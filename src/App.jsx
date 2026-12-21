@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.8.8';
+const APP_VERSION = 'Beta 1.8.9';
 
 const VALID_POSITIONS = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH'];
 const POSITION_KO = {
@@ -3104,12 +3104,38 @@ export default function App() {
     showToast(`대타 ${incoming.name} 투입 완료!`, 'emerald');
   };
 
-  // Tab 4: Add new player (Strict Zero-Stat Rule)
+  // Tab 4: Add new player (Strict Zero-Stat Rule) + auto-compress avatars (160px JPEG ~10KB)
   const handlePhotoUploadFile = (file, onDone) => {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') onDone(reader.result);
+      const rawDataUrl = reader.result;
+      if (typeof rawDataUrl !== 'string') return;
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxSize = 160;
+          const canvas = document.createElement('canvas');
+          canvas.width = maxSize;
+          canvas.height = maxSize;
+          const ctx = canvas.getContext('2d');
+          // Center-crop to square
+          const srcW = img.width;
+          const srcH = img.height;
+          const side = Math.min(srcW, srcH);
+          const sx = (srcW - side) / 2;
+          const sy = (srcH - side) / 2;
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, maxSize, maxSize);
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, maxSize, maxSize);
+          const compressed = canvas.toDataURL('image/jpeg', 0.78);
+          onDone(compressed);
+        } catch {
+          onDone(rawDataUrl);
+        }
+      };
+      img.onerror = () => onDone(rawDataUrl);
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
   };
