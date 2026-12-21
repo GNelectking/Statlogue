@@ -19,6 +19,42 @@ function isPasswordValid(provided, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
+async function runRedisCommand(url, token, commandArray) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(commandArray),
+  });
+  const text = await r.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  if (!r.ok || (json && json.error)) {
+    throw new Error(json?.error || text || `Redis HTTP ${r.status}`);
+  }
+  return json ? json.result : null;
+}
+
+function parseStoredData(raw) {
+  let val = raw;
+  let guard = 0;
+  while (typeof val === 'string' && guard < 3) {
+    try {
+      val = JSON.parse(val);
+    } catch {
+      return null;
+    }
+    guard += 1;
+  }
+  return val && typeof val === 'object' ? val : null;
+}
+
 export default async function handler(req, res) {
   const { url, token } = getRedisConfig();
   const adminPassword = process.env.ADMIN_PASSWORD || '';
@@ -33,12 +69,8 @@ export default async function handler(req, res) {
 
   try {
     if (req.method === 'GET') {
-      const r = await fetch(`${url}/get/${encodeURIComponent(REDIS_KEY)}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = await r.json();
-      const raw = json?.result;
-      const data = typeof raw === 'string' ? JSON.parse(raw) : raw || null;
+      const raw = await runRedisCommand(url, token, ['GET', REDIS_KEY]);
+      const data = parseStoredData(raw);
       return res.status(200).json({ ok: true, data, authRequired });
     }
 
@@ -63,18 +95,7 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: '잘못된 데이터 형식입니다.' });
       }
 
-      const r = await fetch(`${url}/set/${encodeURIComponent(REDIS_KEY)}`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(JSON.stringify(data)),
-      });
-      if (!r.ok) {
-        const text = await r.text();
-        return res.status(502).json({ error: text });
-      }
+      await runRedisCommand(url, token, ['SET', REDIS_KEY, JSON.stringify(data)]);
       return res.status(200).json({ ok: true });
     }
 

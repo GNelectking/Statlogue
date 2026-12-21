@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.8.7';
+const APP_VERSION = 'Beta 1.8.8';
 
 const VALID_POSITIONS = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH'];
 const POSITION_KO = {
@@ -1366,34 +1366,59 @@ export default function App() {
     }
     if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
     cloudSaveTimerRef.current = setTimeout(() => {
-      const payload = {
-        ...state,
-        gameHistoryStack: [],
-      };
-      const headers = { 'Content-Type': 'application/json' };
-      if (adminPwRef.current) {
-        headers['x-admin-password'] = adminPwRef.current;
-      }
-      fetch('/api/state', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ data: payload }),
-      })
-        .then((res) => {
-          if (res.status === 401) {
-            setAuthRequired(true);
-            setIsAdminUnlocked(false);
-            showToast('관리자 잠금이 활성화되어 서버 저장이 차단되었습니다.', 'amber');
-          }
-        })
-        .catch(() => {
-          // Offline — localStorage still holds the latest state
-        });
-    }, 350);
+      saveToCloudNow(state, false);
+    }, 300);
     return () => {
       if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
     };
   }, [state, authRequired, isAdminUnlocked]);
+
+  const saveToCloudNow = async (targetState, notifySuccess = false) => {
+    if (authRequired && !isAdminUnlocked) {
+      if (notifySuccess) {
+        showToast('읽기 전용 상태입니다. 상단 [잠김] 버튼으로 관리자 인증 후 저장하세요.', 'amber');
+      }
+      return false;
+    }
+    const payload = {
+      ...targetState,
+      gameHistoryStack: [],
+    };
+    const headers = { 'Content-Type': 'application/json' };
+    if (adminPwRef.current) {
+      headers['x-admin-password'] = adminPwRef.current;
+    }
+    try {
+      const res = await fetch('/api/state', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ data: payload }),
+      });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        setIsAdminUnlocked(false);
+        showToast('관리자 인증이 만료되어 서버 저장이 차단되었습니다.', 'amber');
+        return false;
+      }
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        showToast(
+          `서버 DB 저장 실패 (${res.status}): ${errJson?.error || '환경변수 확인 필요'}`,
+          'rose'
+        );
+        return false;
+      }
+      if (notifySuccess) {
+        showToast(`선수 명단(${targetState.players.length}명)이 서버 DB에 저장되었습니다!`, 'emerald');
+      }
+      return true;
+    } catch {
+      if (notifySuccess) {
+        showToast('네트워크 연결 실패 — 이 기기에만 임시 저장되었습니다.', 'amber');
+      }
+      return false;
+    }
+  };
 
   const handleAdminUnlockSubmit = async (e) => {
     e?.preventDefault();
@@ -5650,13 +5675,14 @@ export default function App() {
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       try {
                         persistStateSafely(state);
-                        showToast(`선수 명단(${state.players.length}명)이 영구 저장되었습니다 (새로고침 유지)`, 'emerald');
                       } catch {
                         showToast('로컬 저장소 용량 제한으로 저장에 실패했습니다', 'rose');
+                        return;
                       }
+                      await saveToCloudNow(state, true);
                     }}
                     className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 font-extrabold text-xs"
                   >
