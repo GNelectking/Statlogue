@@ -18,6 +18,7 @@ import {
   Download,
   Edit2,
   ListFilter,
+  Lock,
   Moon,
   Plus,
   RefreshCw,
@@ -30,6 +31,7 @@ import {
   Trash2,
   Trophy,
   Undo2,
+  Unlock,
   Upload,
   UserPlus,
   Users,
@@ -38,9 +40,10 @@ import {
 } from 'lucide-react';
 
 const STORAGE_KEY = 'amateur_baseball_db_v3';
+const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.8.5';
+const APP_VERSION = 'Beta 1.8.7';
 
 const VALID_POSITIONS = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH'];
 const POSITION_KO = {
@@ -1159,6 +1162,21 @@ export default function App() {
   const [startGameFromAi, setStartGameFromAi] = useState(false);
   const [runnerAdvancePrompt, setRunnerAdvancePrompt] = useState(null); // { playType: '1루타'|'2루타', baseKey: 'second'|'first', runnerName: string }
 
+  // Admin write-lock states (Vercel ADMIN_PASSWORD)
+  const [authRequired, setAuthRequired] = useState(false);
+  const [adminPassword, setAdminPassword] = useState(() => {
+    try {
+      return window.localStorage.getItem(ADMIN_PW_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [isAdminUnlocked, setIsAdminUnlocked] = useState(true);
+  const [showAdminLoginModal, setShowAdminLoginModal] = useState(false);
+  const [adminPwInput, setAdminPwInput] = useState('');
+  const [adminAuthError, setAdminAuthError] = useState('');
+  const [adminAuthLoading, setAdminAuthLoading] = useState(false);
+
   // Lineup editor sub-states
   const [showQuickAddInLineup, setShowQuickAddInLineup] = useState(false);
   const [quickAddForm, setQuickAddForm] = useState({ name: '', jerseyNumber: '', position: 'LF' });
@@ -1253,9 +1271,180 @@ export default function App() {
     }
   };
 
+  // Cloud DB (Vercel Upstash Redis) automatic sync via /api/state
+  const cloudReadyRef = useRef(false);
+  const skipNextCloudSaveRef = useRef(false);
+  const cloudSaveTimerRef = useRef(null);
+  const adminPwRef = useRef(adminPassword);
+  adminPwRef.current = adminPassword;
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/state', { method: 'GET', cache: 'no-store' });
+        if (!res.ok) {
+          cloudReadyRef.current = true;
+          return;
+        }
+        const json = await res.json();
+        if (cancelled) return;
+        const needsAuth = Boolean(json && json.authRequired);
+        setAuthRequired(needsAuth);
+        if (needsAuth) {
+          const savedPw = adminPwRef.current;
+          if (savedPw) {
+            try {
+              const vRes = await fetch('/api/state', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-admin-password': savedPw,
+                },
+                body: JSON.stringify({ action: 'verify' }),
+              });
+              if (!cancelled) {
+                setIsAdminUnlocked(vRes.ok);
+                if (!vRes.ok) {
+                  try {
+                    window.localStorage.removeItem(ADMIN_PW_STORAGE_KEY);
+                  } catch {
+                    // ignore
+                  }
+                  setAdminPassword('');
+                }
+              }
+            } catch {
+              if (!cancelled) setIsAdminUnlocked(false);
+            }
+          } else {
+            setIsAdminUnlocked(false);
+          }
+        } else {
+          setIsAdminUnlocked(true);
+        }
+
+        if (json && json.data && Array.isArray(json.data.players)) {
+          const remote = json.data;
+          skipNextCloudSaveRef.current = true;
+          setState((prev) => ({
+            ...prev,
+            ...remote,
+            regulationInnings: remote.regulationInnings === 7 ? 7 : 5,
+            maxExtraInnings: 7,
+            offlineMode: true,
+            theme: remote.theme === 'light' ? 'light' : 'dark',
+            softWarnings: Array.isArray(remote.softWarnings) ? remote.softWarnings : [],
+            inningScores: remote.inningScores || { away: {}, home: {} },
+            teamHits: remote.teamHits || { away: 0, home: 0 },
+            teamErrors: remote.teamErrors || { away: 0, home: 0 },
+            teamWalks: remote.teamWalks || { away: 0, home: 0 },
+            pitcherPitchCounts: remote.pitcherPitchCounts || {},
+            gameHistoryStack: [],
+            players: remote.players.map(computeDerivedStats),
+            migratedAllUnassignedV18: true,
+          }));
+        }
+      } catch {
+        // Offline or preview environment — silently keep localStorage
+      } finally {
+        if (!cancelled) cloudReadyRef.current = true;
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     persistStateSafely(state);
-  }, [state]);
+    if (!cloudReadyRef.current) return;
+    if (authRequired && !isAdminUnlocked) return;
+    if (skipNextCloudSaveRef.current) {
+      skipNextCloudSaveRef.current = false;
+      return;
+    }
+    if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
+    cloudSaveTimerRef.current = setTimeout(() => {
+      const payload = {
+        ...state,
+        gameHistoryStack: [],
+      };
+      const headers = { 'Content-Type': 'application/json' };
+      if (adminPwRef.current) {
+        headers['x-admin-password'] = adminPwRef.current;
+      }
+      fetch('/api/state', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ data: payload }),
+      })
+        .then((res) => {
+          if (res.status === 401) {
+            setAuthRequired(true);
+            setIsAdminUnlocked(false);
+            showToast('관리자 잠금이 활성화되어 서버 저장이 차단되었습니다.', 'amber');
+          }
+        })
+        .catch(() => {
+          // Offline — localStorage still holds the latest state
+        });
+    }, 350);
+    return () => {
+      if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
+    };
+  }, [state, authRequired, isAdminUnlocked]);
+
+  const handleAdminUnlockSubmit = async (e) => {
+    e?.preventDefault();
+    const candidate = adminPwInput.trim();
+    if (!candidate) {
+      setAdminAuthError('비밀번호를 입력해 주세요.');
+      return;
+    }
+    setAdminAuthLoading(true);
+    setAdminAuthError('');
+    try {
+      const res = await fetch('/api/state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-password': candidate,
+        },
+        body: JSON.stringify({ action: 'verify' }),
+      });
+      if (res.ok) {
+        setAdminPassword(candidate);
+        setIsAdminUnlocked(true);
+        setAdminPwInput('');
+        setShowAdminLoginModal(false);
+        try {
+          window.localStorage.setItem(ADMIN_PW_STORAGE_KEY, candidate);
+        } catch {
+          // ignore
+        }
+        showToast('관리자 인증 완료! 이제 기록 수정 및 DB 저장이 가능합니다.', 'emerald');
+      } else {
+        setAdminAuthError('비밀번호가 일치하지 않습니다.');
+      }
+    } catch {
+      setAdminAuthError('서버와 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.');
+    } finally {
+      setAdminAuthLoading(false);
+    }
+  };
+
+  const handleAdminLockOut = () => {
+    setAdminPassword('');
+    setIsAdminUnlocked(false);
+    setShowAdminLoginModal(false);
+    try {
+      window.localStorage.removeItem(ADMIN_PW_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    showToast('관리자 모드가 잠겼습니다 (읽기 전용).', 'slate');
+  };
 
   useEffect(() => {
     const flushOnLeave = () => persistStateSafely(latestStateRef.current);
@@ -3747,6 +3936,35 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {authRequired && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminAuthError('');
+                  setAdminPwInput('');
+                  setShowAdminLoginModal(true);
+                }}
+                title={isAdminUnlocked ? '관리자 잠금 설정' : '관리자 잠금 해제'}
+                className={`statlog-header-btn px-2 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition ${
+                  isAdminUnlocked
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                }`}
+              >
+                {isAdminUnlocked ? (
+                  <>
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>관리자</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>잠김</span>
+                  </>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setShowBackupModal(true)}
@@ -3756,14 +3974,16 @@ export default function App() {
               <Download className="w-4 h-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => setShowResetDbModal(true)}
-              title="초기 데이터 복원"
-              className="statlog-header-btn p-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 hover:text-amber-300 hover:border-amber-500/40 transition"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
+            {(!authRequired || isAdminUnlocked) && (
+              <button
+                type="button"
+                onClick={() => setShowResetDbModal(true)}
+                title="초기 데이터 복원"
+                className="statlog-header-btn p-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 hover:text-amber-300 hover:border-amber-500/40 transition"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </header>
 
@@ -3782,6 +4002,27 @@ export default function App() {
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{toast.message}</span>
             </div>
+          </div>
+        )}
+
+        {/* Read-Only Mode Notice Banner */}
+        {authRequired && !isAdminUnlocked && (
+          <div className="mx-3.5 mt-2.5 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/40 flex items-center justify-between gap-2 text-[11px] text-amber-300 font-semibold">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">읽기 전용 모드 (서버 데이터 수정 잠김)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setAdminAuthError('');
+                setAdminPwInput('');
+                setShowAdminLoginModal(true);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-200 font-extrabold shrink-0"
+            >
+              잠금 해제
+            </button>
           </div>
         )}
 
@@ -5879,6 +6120,88 @@ export default function App() {
         </nav>
 
         {/* ================= MODALS ================= */}
+
+        {/* Admin Password Modal */}
+        {showAdminLoginModal && (
+          <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+            <div className="w-full max-w-[360px] bg-slate-900 border border-slate-700 rounded-2xl p-4 space-y-3.5 shadow-2xl">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-black text-slate-50 flex items-center gap-1.5">
+                  {isAdminUnlocked ? (
+                    <Unlock className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Lock className="w-4 h-4 text-amber-400" />
+                  )}
+                  {isAdminUnlocked ? '관리자 모드 활성화됨' : '관리자 잠금 해제'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowAdminLoginModal(false)}
+                  className="p-1 text-slate-400 hover:text-slate-100"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {isAdminUnlocked ? (
+                <div className="space-y-3">
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    현재 이 기기에서 모든 기록 수정과 DB 저장이 허용되어 있습니다. 공용 기기에서 사용을 마쳤다면 다시 잠그세요.
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminLoginModal(false)}
+                      className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs"
+                    >
+                      유지하기
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAdminLockOut}
+                      className="py-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 font-extrabold text-xs"
+                    >
+                      읽기 전용으로 잠그기
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleAdminUnlockSubmit} className="space-y-3">
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    외부 조작 방지를 위해 서버 저장이 잠겨 있습니다. Vercel에 설정한 관리자 비밀번호를 입력해 주세요.
+                  </p>
+                  <input
+                    type="password"
+                    autoFocus
+                    placeholder="관리자 비밀번호 입력"
+                    value={adminPwInput}
+                    onChange={(e) => setAdminPwInput(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 focus:border-emerald-500 rounded-xl px-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 outline-none"
+                  />
+                  {adminAuthError && (
+                    <div className="text-[11px] font-bold text-rose-400">{adminAuthError}</div>
+                  )}
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminLoginModal(false)}
+                      className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs"
+                    >
+                      취소
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={adminAuthLoading}
+                      className="py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs disabled:opacity-60"
+                    >
+                      {adminAuthLoading ? '확인 중...' : '잠금 해제'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Game Over / Walk-Off Modal */}
         {gameOverModal && (
