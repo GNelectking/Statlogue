@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.8.9';
+const APP_VERSION = 'Beta 1.9.1';
 
 const VALID_POSITIONS = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH'];
 const POSITION_KO = {
@@ -300,7 +300,8 @@ class PitcherDecisionEngine {
 
   evaluateGame({ events = [], finalAwayScore = 0, finalHomeScore = 0, scheduledInnings }) {
     const targetInnings = scheduledInnings || this.scheduledInnings;
-    const minStarterOuts = targetInnings <= 5 ? 12 : 15; // 4 IP for 5-inning cold game, 5 IP for 9-inning game
+    const minStarterInnings = targetInnings <= 5 ? 3 : targetInnings <= 7 ? 4 : 5;
+    const minStarterOuts = minStarterInnings * 3; // 5이닝 경기: 3이닝(9아웃), 7이닝 경기: 4이닝(12아웃), 9이닝 경기: 5이닝(15아웃)
 
     // Edge Case 3: Tie game -> both Win & Loss are null
     if (finalAwayScore === finalHomeScore) {
@@ -383,10 +384,11 @@ class PitcherDecisionEngine {
         const activeConcedingApp = appearances[concededTeam].find(
           (a) => a.pitcherId === currentPitcher[concededTeam]
         );
-        if (activeConcedingApp && concededTeam === winningTeam) {
+        if (concededTeam === winningTeam) {
           const newWinDiff = winningTeam === 'home' ? home - away : away - home;
           if (prevWinnerDiff > 0 && newWinDiff <= 0) {
-            activeConcedingApp.relinquishedLead = true;
+            if (activeConcedingApp) activeConcedingApp.relinquishedLead = true;
+            if (respApp) respApp.relinquishedLead = true;
           }
         }
 
@@ -466,7 +468,7 @@ class PitcherDecisionEngine {
             )}이닝 무실점 호투 구원 투수에게 승리 부여`;
           } else {
             winningPitcherId = pitcherOfRecord.pitcherId;
-            reasonLog = `선발 ${formatIP(pitcherOfRecord.outs)}이닝 투구(${pitcherOfRecord.runs}실점)로 5이닝 요건 충족 및 리드 유지`;
+            reasonLog = `선발 ${formatIP(pitcherOfRecord.outs)}이닝 투구(${pitcherOfRecord.runs}실점)로 ${minStarterInnings}이닝 요건 충족 및 리드 유지`;
           }
         } else {
           // Starter < 5 innings -> Most Effective Relief Pitcher
@@ -490,22 +492,29 @@ class PitcherDecisionEngine {
       }
     }
 
-    // ③ Extensible Save & Hold Evaluation
+    // ③ Official KBO/MLB Save & Hold Evaluation
     let savePitcherId = null;
     const holdPitcherIds = [];
     if (winApps.length > 1) {
       const finisher = winApps[winApps.length - 1];
-      if (finisher.pitcherId !== winningPitcherId) {
+      if (
+        finisher.pitcherId !== winningPitcherId &&
+        finisher.outs >= 1 &&
+        finisher.entryLead > 0 &&
+        !finisher.relinquishedLead
+      ) {
         const isSaveSit =
-          (finisher.entryLead > 0 && finisher.entryLead <= 3 && finisher.outs >= 3) ||
-          (finisher.entryLead > 0 && finisher.entryLead <= 2 + finisher.entryRunners) ||
-          (finisher.entryLead > 0 && finisher.outs >= 9);
+          (finisher.entryLead <= 3 && finisher.outs >= 3) ||
+          finisher.entryLead <= 2 + finisher.entryRunners ||
+          finisher.outs >= 9;
         if (isSaveSit) {
           savePitcherId = finisher.pitcherId;
         }
       }
 
-      // Holds for middle relievers
+      // KBO/MLB Hold: middle reliever (not starter, not finisher, not winning pitcher),
+      // enters in save situation (lead <= 3 or tying run on base/at bat/on deck),
+      // records at least 1 out (1/3 IP), and never relinquishes lead (including inherited runners).
       winApps.slice(1, -1).forEach((rel) => {
         const enteredInSaveSit =
           rel.entryLead > 0 && (rel.entryLead <= 3 || rel.entryLead <= 2 + rel.entryRunners);
@@ -1232,6 +1241,7 @@ export default function App() {
     team: 'unassigned',
   });
   const [deletePlayerConfirm, setDeletePlayerConfirm] = useState(null);
+  const [resetPlayerConfirm, setResetPlayerConfirm] = useState(null);
 
   // Tab 5 Stats states
   const [selectedStatPlayerId, setSelectedStatPlayerId] = useState('p_rumae');
@@ -3195,6 +3205,122 @@ export default function App() {
     showToast('선수 정보가 수정되었습니다', 'emerald');
   };
 
+  // Single Player Record Reset (keeps profile photo, name, jerseyNumber, position, throwsBats, tier; resets stats to 0 and team to 'unassigned')
+  const handleResetSinglePlayerStats = (playerId) => {
+    const target = state.players.find((p) => p.id === playerId) || playerMap[playerId];
+    if (!target) return;
+    if (authRequired && !isAdminUnlocked) {
+      showToast('읽기 전용 상태입니다. 상단 [잠김] 버튼으로 관리자 인증 후 초기화하세요.', 'amber');
+      return;
+    }
+
+    setState((prev) => {
+      const nextPlayers = prev.players.map((p) => {
+        if (p.id !== playerId) return p;
+        return computeDerivedStats({
+          ...p,
+          team: 'unassigned',
+          batterRaw: {
+            ab: 0,
+            pa: 0,
+            walks: 0,
+            hbp: 0,
+            sf: 0,
+            singles: 0,
+            doubles: 0,
+            triples: 0,
+            hr: 0,
+            sb: 0,
+            rbi: 0,
+            runs: 0,
+          },
+          pitcherRaw: {
+            pitchingOuts: 0,
+            earnedRuns: 0,
+            runsAllowed: 0,
+            hitsAllowed: 0,
+            battersFaced: 0,
+            so: 0,
+            bb: 0,
+            wins: 0,
+            losses: 0,
+            holds: 0,
+            saves: 0,
+            oppTotalBases: 0,
+          },
+        });
+      });
+
+      const cleanLineup = (lineup) =>
+        lineup
+          .filter((slot) => slot.playerId !== playerId)
+          .map((slot) => ({
+            ...slot,
+            originalPlayerId: slot.originalPlayerId === playerId ? null : slot.originalPlayerId,
+          }));
+
+      const nextOurLineup = cleanLineup(prev.ourLineup);
+      const nextOppLineup = cleanLineup(prev.opponentLineup);
+
+      const cleanBases = {
+        first: prev.bases.first?.playerId === playerId ? null : prev.bases.first,
+        second: prev.bases.second?.playerId === playerId ? null : prev.bases.second,
+        third: prev.bases.third?.playerId === playerId ? null : prev.bases.third,
+      };
+
+      const nextTimeline = prev.gameTimeline.filter(
+        (log) => log.batterId !== playerId && log.pitcherId !== playerId
+      );
+
+      const fallbackOurP =
+        nextPlayers.find((p) => p.team === 'our' && p.pitcherEligible)?.id ||
+        nextPlayers.find((p) => p.team === 'our')?.id ||
+        '';
+      const fallbackOppP =
+        nextPlayers.find((p) => p.team === 'opponent' && p.pitcherEligible)?.id ||
+        nextPlayers.find((p) => p.team === 'opponent')?.id ||
+        '';
+
+      const nextOurP = prev.ourCurrentPitcherId === playerId ? fallbackOurP : prev.ourCurrentPitcherId;
+      const nextOppP = prev.oppCurrentPitcherId === playerId ? fallbackOppP : prev.oppCurrentPitcherId;
+      const nextActiveP =
+        prev.activePitcherId === playerId ? (prev.isBottom ? nextOurP : nextOppP) : prev.activePitcherId;
+
+      const nextPitcherPitchCounts = { ...(prev.pitcherPitchCounts || {}) };
+      if (playerId in nextPitcherPitchCounts) {
+        delete nextPitcherPitchCounts[playerId];
+      }
+
+      return {
+        ...prev,
+        players: nextPlayers,
+        ourLineup: nextOurLineup.length
+          ? nextOurLineup
+          : [{ slotId: `our_${Date.now()}`, playerId: null, originalPlayerId: null }],
+        opponentLineup: nextOppLineup.length
+          ? nextOppLineup
+          : [{ slotId: `opp_${Date.now()}`, playerId: null, originalPlayerId: null }],
+        ourDedicatedPitcherId:
+          prev.ourDedicatedPitcherId === playerId ? fallbackOurP : prev.ourDedicatedPitcherId,
+        oppDedicatedPitcherId:
+          prev.oppDedicatedPitcherId === playerId ? fallbackOppP : prev.oppDedicatedPitcherId,
+        ourCurrentPitcherId: nextOurP,
+        oppCurrentPitcherId: nextOppP,
+        activePitcherId: nextActiveP,
+        ourBatterIndex: Math.min(prev.ourBatterIndex, Math.max(0, nextOurLineup.length - 1)),
+        oppBatterIndex: Math.min(prev.oppBatterIndex, Math.max(0, nextOppLineup.length - 1)),
+        pitcherPitchCounts: nextPitcherPitchCounts,
+        bases: cleanBases,
+        gameTimeline: nextTimeline,
+        gameHistoryStack: [],
+      };
+    });
+
+    setResetPlayerConfirm(null);
+    setEditingRosterPlayer(null);
+    showToast(`${target.name} 선수의 기록을 초기화하고 소속을 전체로 변경했습니다`, 'amber');
+  };
+
   // Tab 2: Live RE24 Inherited Runner Summary
   const liveRe24Summary = useMemo(() => {
     const engine = new RE24InheritedRunnerEngine();
@@ -5100,173 +5226,6 @@ export default function App() {
                     </div>
                   ))
                 )}
-              </div>
-
-              {/* RE24 승계 주자 조정 실점(RA) & A→B→C 다중 교체 검증 모듈 */}
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-extrabold text-emerald-400">
-                      RE24 승계 주자 조정 실점 (RA)
-                    </h2>
-                    <p className="text-[11px] text-slate-400">
-                      기대 득점 행렬 기반 책임 실점 · IR / IS / IRS% 자동 집계
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRe24TestResult(runSampleMultiChangeRE24Test());
-                      showToast('A → B → C 다중 투수 교체 RE24 검증 완료!', 'emerald');
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] font-extrabold shrink-0"
-                  >
-                    A→B→C 검증
-                  </button>
-                </div>
-
-                {/* Live Game RE24 Table */}
-                {liveRe24Summary.pitchers.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-bold text-slate-300">현재 경기 투수별 RE24 리포트</div>
-                    <div className="space-y-1">
-                      {liveRe24Summary.pitchers.map((p) => (
-                        <div
-                          key={p.pitcherId}
-                          className="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 flex items-center justify-between text-[11px]"
-                        >
-                          <div className="font-bold text-slate-100 truncate max-w-[110px]">
-                            {p.pitcherName}
-                          </div>
-                          <div className="flex items-center gap-2 tabular-nums">
-                            <span className="text-slate-400">
-                              실점 <strong className="text-slate-100">{p.directRunsAllowed}</strong>
-                            </span>
-                            <span className="text-emerald-400 font-black">
-                              조정RA {p.adjustedRA.toFixed(2)}
-                            </span>
-                            <span className="text-amber-300">
-                              IR/IS {p.inheritedRunners}/{p.inheritedScored} ({p.irsPercent}%)
-                            </span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Built-in A -> B -> C Multi-Change Verification Result */}
-                {re24TestResult && (
-                  <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-2">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-extrabold text-sky-300">
-                        검증 시뮬레이션: 1이닝 다중 교체 (A → B → C)
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                          re24TestResult.conservationPass
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : 'bg-rose-500/20 text-rose-300'
-                        }`}
-                      >
-                        {re24TestResult.conservationPass ? '합계 보존 PASS' : 'CHECK'}
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-slate-400 leading-relaxed">
-                      A→B 교체(1사 1·2루): RE={re24TestResult.reBIn.toFixed(3)} · B→C 교체(2사 1·3루): RE={re24TestResult.reCIn.toFixed(3)} · 이닝종료: RE={re24TestResult.reEnd.toFixed(2)}
-                    </div>
-                    <div className="space-y-1">
-                      {re24TestResult.pitchers.map((p) => (
-                        <div
-                          key={p.pitcherId}
-                          className="flex items-center justify-between text-[11px] px-2 py-1 rounded bg-slate-900/90 tabular-nums"
-                        >
-                          <span className="font-bold text-slate-200">{p.pitcherName}</span>
-                          <span className="text-slate-400">
-                            직접 {p.directRunsAllowed} ·{' '}
-                            <strong className="text-emerald-400">RA {p.adjustedRA.toFixed(3)}</strong> ·{' '}
-                            <strong className="text-amber-300">
-                              IR {p.inheritedRunners}/IS {p.inheritedScored} ({p.irsPercent}%)
-                            </strong>
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="text-[10px] text-slate-400 text-right tabular-nums">
-                      총 실제 실점 {re24TestResult.totalActualRuns}점 = 조정 RA 합계{' '}
-                      <strong className="text-emerald-300">
-                        {re24TestResult.totalAdjustedRA.toFixed(3)}점
-                      </strong>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 공식 야구 규칙 승·패 / 홀드·세이브 자동 판정 & 3대 시나리오 단위 테스트 */}
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-extrabold text-amber-300">
-                      승·패 / 홀드·세이브 자동 판정 (KBO/MLB)
-                    </h2>
-                    <p className="text-[11px] text-slate-400">
-                      선발 5이닝·구원 기여도·승계주자 책임·규칙 9.17(b) 단위 검증
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDecisionTests(runPitcherDecisionUnitTests());
-                      showToast('승·패 판정 3대 시나리오 단위 테스트 검증 완료!', 'emerald');
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-extrabold shrink-0"
-                  >
-                    단위 테스트
-                  </button>
-                </div>
-
-                <div className="space-y-2">
-                  {decisionTests.map((t) => (
-                    <div
-                      key={t.id}
-                      className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-100">{t.title}</span>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-black shrink-0 ${
-                            t.pass
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-rose-500/20 text-rose-300'
-                          }`}
-                        >
-                          {t.pass ? 'PASS' : 'FAIL'}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-300 flex flex-wrap gap-x-2.5 gap-y-0.5">
-                        <span>
-                          승: <strong className="text-emerald-400">{t.result.winning_pitcher_id || '없음'}</strong>
-                        </span>
-                        <span>
-                          패: <strong className="text-rose-400">{t.result.losing_pitcher_id || '없음'}</strong>
-                        </span>
-                        {t.result.save_pitcher_id && (
-                          <span>
-                            세이브: <strong className="text-sky-400">{t.result.save_pitcher_id}</strong>
-                          </span>
-                        )}
-                        {t.result.hold_pitcher_ids?.length > 0 && (
-                          <span>
-                            홀드: <strong className="text-amber-300">{t.result.hold_pitcher_ids.join(', ')}</strong>
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] text-slate-400 leading-relaxed">
-                        판정 근거: {t.result.reason_log}
-                      </div>
-                    </div>
-                  ))}
-                </div>
               </div>
 
               {/* Interactive Game Timeline */}
@@ -7444,6 +7403,20 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => setResetPlayerConfirm(editingRosterPlayer)}
+                  className="w-full py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/40 text-amber-300 font-bold text-xs flex items-center justify-center gap-1.5 transition"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>이 선수 기록 초기화 (소속 → 전체)</span>
+                </button>
+                <p className="text-[10px] text-slate-400 text-center leading-snug">
+                  프로필 사진·이름·등번호·주 포지션·투타 유형·실력 티어는 유지됩니다.
+                </p>
+              </div>
+
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
                   type="button"
@@ -7460,6 +7433,41 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {/* Tab 4: Single Player Record Reset Confirmation Modal */}
+        {resetPlayerConfirm && (
+          <div className="fixed inset-0 z-[60] bg-slate-950/85 flex items-center justify-center p-4">
+            <div className="w-full max-w-[360px] bg-slate-900 border border-amber-500/50 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="w-4 h-4 text-amber-400 shrink-0" />
+                <h3 className="text-sm font-black text-amber-300">선수 기록 초기화</h3>
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                <span className="font-bold text-slate-100">{resetPlayerConfirm.name}</span> 선수의 타자·투수 누적 기록과 진행 중인 경기 로그를 초기화하고, 소속을{' '}
+                <span className="font-bold text-amber-300">전체 (미배정)</span>으로 돌리시겠습니까?
+              </p>
+              <p className="text-[11px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 leading-relaxed">
+                유지 항목: 프로필 사진, 이름, 등번호, 주 포지션, 투타 유형, 실력 티어
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setResetPlayerConfirm(null)}
+                  className="py-2.5 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs"
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleResetSinglePlayerStats(resetPlayerConfirm.id)}
+                  className="py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 font-extrabold text-xs"
+                >
+                  기록 초기화
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
