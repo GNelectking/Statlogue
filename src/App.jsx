@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.1';
+const APP_VERSION = 'Beta 1.9.2';
 
 const VALID_POSITIONS = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH'];
 const POSITION_KO = {
@@ -799,8 +799,43 @@ function formatDec2(val) {
   return val.toFixed(2);
 }
 
-function computeDerivedStats(player) {
-  const b = player.batterRaw;
+function createEmptyBatterRaw() {
+  return {
+    ab: 0,
+    pa: 0,
+    walks: 0,
+    hbp: 0,
+    sf: 0,
+    singles: 0,
+    doubles: 0,
+    triples: 0,
+    hr: 0,
+    sb: 0,
+    rbi: 0,
+    runs: 0,
+  };
+}
+
+function createEmptyPitcherRaw() {
+  return {
+    pitchingOuts: 0,
+    earnedRuns: 0,
+    runsAllowed: 0,
+    hitsAllowed: 0,
+    battersFaced: 0,
+    so: 0,
+    bb: 0,
+    wins: 0,
+    losses: 0,
+    holds: 0,
+    saves: 0,
+    oppTotalBases: 0,
+  };
+}
+
+function deriveStatsFromRaw(bRaw, pRaw) {
+  const b = bRaw || createEmptyBatterRaw();
+  const p = pRaw || createEmptyPitcherRaw();
   const hits = (b.singles || 0) + (b.doubles || 0) + (b.triples || 0) + (b.hr || 0);
   const ab = b.ab || 0;
   const walks = b.walks || 0;
@@ -813,7 +848,7 @@ function computeDerivedStats(player) {
   const slg = ab > 0 ? totalBases / ab : 0;
   const ops = obp + slg;
   const war =
-    b.pa === 0 && (player.pitcherRaw.pitchingOuts || 0) === 0
+    b.pa === 0 && (p.pitchingOuts || 0) === 0
       ? 0
       : Number(
           (
@@ -823,7 +858,6 @@ function computeDerivedStats(player) {
           ).toFixed(2)
         );
 
-  const p = player.pitcherRaw;
   const pOuts = p.pitchingOuts || 0;
   const ipNumeric = pOuts / 3;
   const era = pOuts === 0 ? ((p.earnedRuns || 0) > 0 ? Infinity : 0) : ((p.earnedRuns || 0) * 9) / ipNumeric;
@@ -836,7 +870,6 @@ function computeDerivedStats(player) {
   const oppOps = (p.battersFaced || 0) > 0 ? oppObp + oppSlg : 0;
 
   return {
-    ...player,
     batterStats: {
       avg,
       obp,
@@ -863,6 +896,27 @@ function computeDerivedStats(player) {
       saves: p.saves || 0,
       er: p.earnedRuns || 0,
     },
+  };
+}
+
+function computeDerivedStats(player) {
+  const batterRaw = player.batterRaw || createEmptyBatterRaw();
+  const pitcherRaw = player.pitcherRaw || createEmptyPitcherRaw();
+  const szBatterRaw = player.szBatterRaw || createEmptyBatterRaw();
+  const szPitcherRaw = player.szPitcherRaw || createEmptyPitcherRaw();
+  const catcherDerived = deriveStatsFromRaw(batterRaw, pitcherRaw);
+  const szDerived = deriveStatsFromRaw(szBatterRaw, szPitcherRaw);
+
+  return {
+    ...player,
+    batterRaw,
+    pitcherRaw,
+    szBatterRaw,
+    szPitcherRaw,
+    batterStats: catcherDerived.batterStats,
+    pitcherStats: catcherDerived.pitcherStats,
+    szBatterStats: szDerived.batterStats,
+    szPitcherStats: szDerived.pitcherStats,
   };
 }
 
@@ -1028,6 +1082,7 @@ function createInitialState() {
     ourDedicatedPitcherId: defaultOurPitcher?.id || '',
     oppDedicatedPitcherId: defaultOppPitcher?.id || '',
     regulationInnings: REGULATION_INNINGS,
+    zoneMode: 'catcher', // 'catcher' | 'strikezone'
     maxExtraInnings: MAX_EXTRA_INNINGS,
     gameStarted: false,
     inning: 1,
@@ -1113,6 +1168,7 @@ function loadSavedState() {
       ...parsed,
       regulationInnings: regInnings,
       maxExtraInnings: maxInnings,
+      zoneMode: parsed.zoneMode === 'strikezone' ? 'strikezone' : 'catcher',
       softWarnings: Array.isArray(parsed.softWarnings) ? parsed.softWarnings : [],
       inningScores: parsed.inningScores || { away: {}, home: {} },
       teamHits: parsed.teamHits || { away: 0, home: 0 },
@@ -1168,6 +1224,7 @@ export default function App() {
   const [gameOverModal, setGameOverModal] = useState(null); // { title: '경기 종료' | '끝내기', awayScore, homeScore, inningText }
   const [showStartGameModal, setShowStartGameModal] = useState(false);
   const [selectedStartInnings, setSelectedStartInnings] = useState(5);
+  const [selectedStartZoneMode, setSelectedStartZoneMode] = useState('catcher');
   const [startGameFromAi, setStartGameFromAi] = useState(false);
   const [runnerAdvancePrompt, setRunnerAdvancePrompt] = useState(null); // { playType: '1루타'|'2루타', baseKey: 'second'|'first', runnerName: string }
 
@@ -1248,6 +1305,7 @@ export default function App() {
   // Compact Season Ranking source inside Tab 5
   const [rankingSource, setRankingSource] = useState('all'); // 'all' | 'completed'
   const [statViewMode, setStatViewMode] = useState('batter'); // 'batter' | 'pitcher'
+  const [statZoneFilter, setStatZoneFilter] = useState('catcher'); // 'catcher' | 'strikezone'
   const [showPhotoModal, setShowPhotoModal] = useState(false);
   const [showShareCardModal, setShowShareCardModal] = useState(false);
 
@@ -1641,9 +1699,11 @@ export default function App() {
       finalHomeScore: finalHome,
     });
 
+    const gameZoneMode = prev.zoneMode === 'strikezone' ? 'strikezone' : 'catcher';
+    const decisionPKey = gameZoneMode === 'strikezone' ? 'szPitcherRaw' : 'pitcherRaw';
     const finalPlayers = updatedPlayers.map((p) => {
       let changed = false;
-      const pr = { ...p.pitcherRaw };
+      const pr = { ...(p[decisionPKey] || createEmptyPitcherRaw()) };
       if (decision.winning_pitcher_id && p.id === decision.winning_pitcher_id) {
         pr.wins = (pr.wins || 0) + 1;
         changed = true;
@@ -1660,7 +1720,7 @@ export default function App() {
         pr.holds = (pr.holds || 0) + 1;
         changed = true;
       }
-      return changed ? computeDerivedStats({ ...p, pitcherRaw: pr }) : p;
+      return changed ? computeDerivedStats({ ...p, [decisionPKey]: pr }) : p;
     });
 
     setGameOverModal({
@@ -1674,6 +1734,7 @@ export default function App() {
     const newCompletedGame = {
       id: `game_${Date.now()}`,
       gameNumber: (prev.completedGames?.length || 0) + 1,
+      zoneMode: gameZoneMode,
       awayScore: finalAway,
       homeScore: finalHome,
       title,
@@ -1866,6 +1927,8 @@ export default function App() {
       const nextPitcherGameRuns = JSON.parse(JSON.stringify(prev.pitcherGameRuns));
       const newRe24Runs = [];
       const newDecisionEvs = [];
+      const bKey = prev.zoneMode === 'strikezone' ? 'szBatterRaw' : 'batterRaw';
+      const pKey = prev.zoneMode === 'strikezone' ? 'szPitcherRaw' : 'pitcherRaw';
       const curDefTeamKey = prev.isBottom ? 'away' : 'home';
       const curScoreTeamKey = prev.isBottom ? 'home' : 'away';
 
@@ -1876,13 +1939,13 @@ export default function App() {
         else nextAway += 1;
 
         if (runner.playerId && pIdxMap[runner.playerId] !== undefined) {
-          playersCopy[pIdxMap[runner.playerId]].batterRaw.runs += 1;
+          playersCopy[pIdxMap[runner.playerId]][bKey].runs += 1;
         }
         const respId = runner.responsiblePitcherId || pitcherObj?.id;
         if (respId && pIdxMap[respId] !== undefined) {
-          playersCopy[pIdxMap[respId]].pitcherRaw.runsAllowed += 1;
+          playersCopy[pIdxMap[respId]][pKey].runsAllowed += 1;
           if (isEarned) {
-            playersCopy[pIdxMap[respId]].pitcherRaw.earnedRuns += 1;
+            playersCopy[pIdxMap[respId]][pKey].earnedRuns += 1;
           }
           if (!nextPitcherGameRuns[respId]) nextPitcherGameRuns[respId] = { runs: 0, earned: 0 };
           nextPitcherGameRuns[respId].runs += 1;
@@ -1921,17 +1984,17 @@ export default function App() {
         const advanceSteps = playType === '1루타' ? 1 : playType === '2루타' ? 2 : playType === '3루타' ? 3 : 4;
         if (prev.isBottom) nextTeamHits.home += 1;
         else nextTeamHits.away += 1;
-        batterObj.batterRaw.pa += 1;
-        batterObj.batterRaw.ab += 1;
-        if (advanceSteps === 1) batterObj.batterRaw.singles += 1;
-        if (advanceSteps === 2) batterObj.batterRaw.doubles += 1;
-        if (advanceSteps === 3) batterObj.batterRaw.triples += 1;
-        if (advanceSteps === 4) batterObj.batterRaw.hr += 1;
+        batterObj[bKey].pa += 1;
+        batterObj[bKey].ab += 1;
+        if (advanceSteps === 1) batterObj[bKey].singles += 1;
+        if (advanceSteps === 2) batterObj[bKey].doubles += 1;
+        if (advanceSteps === 3) batterObj[bKey].triples += 1;
+        if (advanceSteps === 4) batterObj[bKey].hr += 1;
 
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
-          pitcherObj.pitcherRaw.hitsAllowed += 1;
-          pitcherObj.pitcherRaw.oppTotalBases = (pitcherObj.pitcherRaw.oppTotalBases || 0) + advanceSteps;
+          pitcherObj[pKey].battersFaced += 1;
+          pitcherObj[pKey].hitsAllowed += 1;
+          pitcherObj[pKey].oppTotalBases = (pitcherObj[pKey].oppTotalBases || 0) + advanceSteps;
         }
 
         const runnersToAdvance = [
@@ -1976,21 +2039,21 @@ export default function App() {
           nextBases.first = makeRunner(false);
         }
 
-        batterObj.batterRaw.rbi += rbiOnPlay;
+        batterObj[bKey].rbi += rbiOnPlay;
       } else if (playType === '볼넷' || playType === '사구') {
-        batterObj.batterRaw.pa += 1;
+        batterObj[bKey].pa += 1;
         if (playType === '볼넷') {
-          batterObj.batterRaw.walks += 1;
+          batterObj[bKey].walks += 1;
           if (prev.isBottom) nextTeamWalks.home += 1;
           else nextTeamWalks.away += 1;
         } else {
-          batterObj.batterRaw.hbp += 1;
+          batterObj[bKey].hbp += 1;
         }
         nextInningWalks += 1;
 
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
-          pitcherObj.pitcherRaw.bb += 1;
+          pitcherObj[pKey].battersFaced += 1;
+          pitcherObj[pKey].bb += 1;
         }
 
         // Forced advance only
@@ -2007,15 +2070,15 @@ export default function App() {
           nextBases.second = nextBases.first;
         }
         nextBases.first = makeRunner(false);
-        batterObj.batterRaw.rbi += rbiOnPlay;
+        batterObj[bKey].rbi += rbiOnPlay;
       } else if (playType === '실책 출루') {
         if (prev.isBottom) nextTeamErrors.away += 1;
         else nextTeamErrors.home += 1;
-        batterObj.batterRaw.pa += 1;
-        batterObj.batterRaw.ab += 1;
+        batterObj[bKey].pa += 1;
+        batterObj[bKey].ab += 1;
         nextVirtualOuts += 1;
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
+          pitcherObj[pKey].battersFaced += 1;
         }
         if (nextBases.third) {
           const res = addRunForRunner({ ...nextBases.third, reachedOnError: true });
@@ -2027,9 +2090,9 @@ export default function App() {
         nextBases.first = makeRunner(true);
       } else if (playType === '포수 타격방해') {
         // Rule C: reaches 1B with reachedOnError: true, no official AB charged
-        batterObj.batterRaw.pa += 1;
+        batterObj[bKey].pa += 1;
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
+          pitcherObj[pKey].battersFaced += 1;
         }
         if (nextBases.first) {
           if (nextBases.second) {
@@ -2044,37 +2107,37 @@ export default function App() {
         }
         nextBases.first = makeRunner(true);
       } else if (playType === '삼진' || playType === '땅볼 아웃' || playType === '뜬공 아웃' || playType === '직선타') {
-        batterObj.batterRaw.pa += 1;
-        batterObj.batterRaw.ab += 1;
+        batterObj[bKey].pa += 1;
+        batterObj[bKey].ab += 1;
         nextOuts += 1;
         nextVirtualOuts += 1;
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
-          pitcherObj.pitcherRaw.pitchingOuts += 1;
-          if (playType === '삼진') pitcherObj.pitcherRaw.so += 1;
+          pitcherObj[pKey].battersFaced += 1;
+          pitcherObj[pKey].pitchingOuts += 1;
+          if (playType === '삼진') pitcherObj[pKey].so += 1;
         }
       } else if (playType === '병살타') {
         if (prev.outs >= 2) return prev;
-        batterObj.batterRaw.pa += 1;
-        batterObj.batterRaw.ab += 1;
+        batterObj[bKey].pa += 1;
+        batterObj[bKey].ab += 1;
         nextOuts += 2;
         nextVirtualOuts += 2;
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
-          pitcherObj.pitcherRaw.pitchingOuts += 2;
+          pitcherObj[pKey].battersFaced += 1;
+          pitcherObj[pKey].pitchingOuts += 2;
         }
         // Clear lead forced runner
         if (nextBases.first) nextBases.first = null;
         else if (nextBases.second) nextBases.second = null;
         else if (nextBases.third) nextBases.third = null;
       } else if (playType === '번트') {
-        batterObj.batterRaw.pa += 1;
+        batterObj[bKey].pa += 1;
         nextOuts += 1;
         nextVirtualOuts += 1;
 
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
-          pitcherObj.pitcherRaw.pitchingOuts += 1;
+          pitcherObj[pKey].battersFaced += 1;
+          pitcherObj[pKey].pitchingOuts += 1;
         }
 
         // Advance all base runners by 1 base (3B -> Home if < 3 outs, 2B -> 3B, 1B -> 2B)
@@ -2091,12 +2154,12 @@ export default function App() {
           runsScoredOnPlay += res.scored;
           earnedRunsOnPlay += res.earned;
           rbiOnPlay += res.scored;
-          batterObj.batterRaw.rbi += rbiOnPlay;
+          batterObj[bKey].rbi += rbiOnPlay;
         }
       } else if (playType === '희생플라이') {
-        batterObj.batterRaw.pa += 1;
-        batterObj.batterRaw.sf += 1;
-        batterObj.batterRaw.rbi += 1;
+        batterObj[bKey].pa += 1;
+        batterObj[bKey].sf += 1;
+        batterObj[bKey].rbi += 1;
         rbiOnPlay = 1;
         nextOuts += 1;
         nextVirtualOuts += 1;
@@ -2109,7 +2172,7 @@ export default function App() {
         let respPitcherId = pitcherObj?.id || null;
         if (nextBases.third) {
           if (nextBases.third.playerId && pIdxMap[nextBases.third.playerId] !== undefined) {
-            playersCopy[pIdxMap[nextBases.third.playerId]].batterRaw.runs += 1;
+            playersCopy[pIdxMap[nextBases.third.playerId]][bKey].runs += 1;
           }
           if (nextBases.third.responsiblePitcherId) {
             respPitcherId = nextBases.third.responsiblePitcherId;
@@ -2118,12 +2181,12 @@ export default function App() {
         }
 
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.battersFaced += 1;
-          pitcherObj.pitcherRaw.pitchingOuts += 1;
+          pitcherObj[pKey].battersFaced += 1;
+          pitcherObj[pKey].pitchingOuts += 1;
         }
         if (respPitcherId && pIdxMap[respPitcherId] !== undefined) {
-          playersCopy[pIdxMap[respPitcherId]].pitcherRaw.runsAllowed += 1;
-          playersCopy[pIdxMap[respPitcherId]].pitcherRaw.earnedRuns += 1;
+          playersCopy[pIdxMap[respPitcherId]][pKey].runsAllowed += 1;
+          playersCopy[pIdxMap[respPitcherId]][pKey].earnedRuns += 1;
           if (!nextPitcherGameRuns[respPitcherId]) {
             nextPitcherGameRuns[respPitcherId] = { runs: 0, earned: 0 };
           }
@@ -2138,15 +2201,15 @@ export default function App() {
         }
       } else if (playType === '+1 타점') {
         shouldAdvanceBatter = false;
-        batterObj.batterRaw.rbi += 1;
+        batterObj[bKey].rbi += 1;
         rbiOnPlay = 1;
         runsScoredOnPlay = 1;
         earnedRunsOnPlay = 1;
         if (prev.isBottom) nextHome += 1;
         else nextAway += 1;
         if (pitcherObj) {
-          pitcherObj.pitcherRaw.runsAllowed += 1;
-          pitcherObj.pitcherRaw.earnedRuns += 1;
+          pitcherObj[pKey].runsAllowed += 1;
+          pitcherObj[pKey].earnedRuns += 1;
           if (!nextPitcherGameRuns[pitcherObj.id]) {
             nextPitcherGameRuns[pitcherObj.id] = { runs: 0, earned: 0 };
           }
@@ -2404,11 +2467,13 @@ export default function App() {
           second: prev.bases.second ? { ...prev.bases.second } : null,
           third: prev.bases.third ? { ...prev.bases.third } : null,
         };
+        const bKey = prev.zoneMode === 'strikezone' ? 'szBatterRaw' : 'batterRaw';
+        const pKey = prev.zoneMode === 'strikezone' ? 'szPitcherRaw' : 'pitcherRaw';
         const movingRunner = nextBases[baseKey];
         if (!movingRunner) return prev;
 
         if (movingRunner.playerId && pIdxMap[movingRunner.playerId] !== undefined) {
-          playersCopy[pIdxMap[movingRunner.playerId]].batterRaw.sb += 1;
+          playersCopy[pIdxMap[movingRunner.playerId]][bKey].sb += 1;
         }
 
         let nextAway = prev.awayScore;
@@ -2435,12 +2500,12 @@ export default function App() {
           if (prev.isBottom) nextHome += 1;
           else nextAway += 1;
           if (movingRunner.playerId && pIdxMap[movingRunner.playerId] !== undefined) {
-            playersCopy[pIdxMap[movingRunner.playerId]].batterRaw.runs += 1;
+            playersCopy[pIdxMap[movingRunner.playerId]][bKey].runs += 1;
           }
           const respId = movingRunner.responsiblePitcherId || activePitcher?.id;
           if (respId && pIdxMap[respId] !== undefined) {
-            playersCopy[pIdxMap[respId]].pitcherRaw.runsAllowed += 1;
-            if (isEarned) playersCopy[pIdxMap[respId]].pitcherRaw.earnedRuns += 1;
+            playersCopy[pIdxMap[respId]][pKey].runsAllowed += 1;
+            if (isEarned) playersCopy[pIdxMap[respId]][pKey].earnedRuns += 1;
             if (!nextPitcherGameRuns[respId]) nextPitcherGameRuns[respId] = { runs: 0, earned: 0 };
             nextPitcherGameRuns[respId].runs += 1;
             if (isEarned) nextPitcherGameRuns[respId].earned += 1;
@@ -2541,10 +2606,11 @@ export default function App() {
 
         const nextBases = { ...prev.bases, [baseKey]: null };
         const nextOuts = prev.outs + 1;
+        const pKey = prev.zoneMode === 'strikezone' ? 'szPitcherRaw' : 'pitcherRaw';
         const nextVirtualOuts = prev.virtualOuts + 1;
 
         if (activePitcher && pIdxMap[activePitcher.id] !== undefined) {
-          playersCopy[pIdxMap[activePitcher.id]].pitcherRaw.pitchingOuts += 1;
+          playersCopy[pIdxMap[activePitcher.id]][pKey].pitchingOuts += 1;
         }
         const recomputedPlayers = playersCopy.map(computeDerivedStats);
 
@@ -2734,12 +2800,13 @@ export default function App() {
   };
 
   // Start a new game with selected inning format (5 innings w/ max 7 extra OR 7 innings w/ no extra)
-  const handleStartConfiguredGame = (regInningsChoice) => {
+  const handleStartConfiguredGame = (regInningsChoice, zoneModeChoice = 'catcher') => {
     const regInnings = regInningsChoice === 7 ? 7 : 5;
     const maxInnings = 7;
+    const nextZoneMode = zoneModeChoice === 'strikezone' ? 'strikezone' : 'catcher';
 
     if (startGameFromAi && aiResult) {
-      handleApplyAiTeamsToGame(regInnings);
+      handleApplyAiTeamsToGame(regInnings, nextZoneMode);
       setShowStartGameModal(false);
       setStartGameFromAi(false);
       return;
@@ -2764,6 +2831,7 @@ export default function App() {
         ...prev,
         regulationInnings: regInnings,
         maxExtraInnings: maxInnings,
+        zoneMode: nextZoneMode,
         gameStarted: true,
         inning: 1,
         isBottom: false,
@@ -2817,11 +2885,12 @@ export default function App() {
     });
     setShowStartGameModal(false);
     setStartGameFromAi(false);
+    const modeLabel = nextZoneMode === 'strikezone' ? 'S존 기구' : '포수 경기';
     showToast(
       regInnings === 5
-        ? '정규 5이닝 (연장 최대 7회) 경기가 시작되었습니다!'
-        : '정규 7이닝 (연장 없음) 경기가 시작되었습니다!',
-      'emerald'
+        ? `[${modeLabel}] 정규 5이닝 (연장 최대 7회) 경기가 시작되었습니다!`
+        : `[${modeLabel}] 정규 7이닝 (연장 없음) 경기가 시작되었습니다!`,
+      nextZoneMode === 'strikezone' ? 'amber' : 'emerald'
     );
   };
 
@@ -3248,6 +3317,8 @@ export default function App() {
             saves: 0,
             oppTotalBases: 0,
           },
+          szBatterRaw: createEmptyBatterRaw(),
+          szPitcherRaw: createEmptyPitcherRaw(),
         });
       });
 
@@ -3327,24 +3398,36 @@ export default function App() {
     return engine.evaluateEvents(state.re24Events || []);
   }, [state.re24Events]);
 
-  // Compact Season 6-Title Leaders (타율왕, 출루왕, OPS왕, 평균자책점왕, 다승왕, 이닝왕)
+  // Compact Season 6-Title Leaders (타율왕, 출루왕, OPS왕, 평균자책점왕, 다승왕, 이닝왕) - separated by 포수 vs S존 기구
+  const filteredCompletedGames = useMemo(
+    () => (state.completedGames || []).filter((g) => (g.zoneMode || 'catcher') === statZoneFilter),
+    [state.completedGames, statZoneFilter]
+  );
+
   const seasonTitleLeaders = useMemo(() => {
+    const isSz = statZoneFilter === 'strikezone';
     const rows =
       rankingSource === 'completed'
-        ? analyzeCompletedGamesSeasonStats(state.completedGames || [], state.players)
-        : state.players.map((p) => ({
-            player: p,
-            ab: p.batterRaw.ab || 0,
-            pa: p.batterRaw.pa || 0,
-            avg: p.batterStats.avg || 0,
-            obp: p.batterStats.obp || 0,
-            ops: p.batterStats.ops || 0,
-            era: p.pitcherStats.era || 0,
-            wins: p.pitcherStats.wins || 0,
-            pitchingOuts: p.pitcherRaw.pitchingOuts || 0,
-            earnedRuns: p.pitcherRaw.earnedRuns || 0,
-            ip: p.pitcherStats.ip || '0.0',
-          }));
+        ? analyzeCompletedGamesSeasonStats(filteredCompletedGames, state.players)
+        : state.players.map((p) => {
+            const bRaw = isSz ? p.szBatterRaw : p.batterRaw;
+            const bSt = isSz ? p.szBatterStats : p.batterStats;
+            const pRaw = isSz ? p.szPitcherRaw : p.pitcherRaw;
+            const pSt = isSz ? p.szPitcherStats : p.pitcherStats;
+            return {
+              player: p,
+              ab: bRaw.ab || 0,
+              pa: bRaw.pa || 0,
+              avg: bSt.avg || 0,
+              obp: bSt.obp || 0,
+              ops: bSt.ops || 0,
+              era: pSt.era || 0,
+              wins: pSt.wins || 0,
+              pitchingOuts: pRaw.pitchingOuts || 0,
+              earnedRuns: pRaw.earnedRuns || 0,
+              ip: pSt.ip || '0.0',
+            };
+          });
 
     const pickMax = (list, key, minCond) => {
       const eligible = list.filter(minCond);
@@ -3408,7 +3491,7 @@ export default function App() {
         accent: 'text-violet-300',
       },
     ];
-  }, [state.completedGames, state.players, rankingSource]);
+  }, [filteredCompletedGames, state.players, rankingSource, statZoneFilter]);
 
   // Tab 2: Today's MVP auto-calc
   const todaysMvp = useMemo(() => {
@@ -3559,7 +3642,7 @@ export default function App() {
   };
 
   // Apply AI balanced teams directly to Tab 1 Our/Opponent Lineups and start game
-  const handleApplyAiTeamsToGame = (regInningsChoice = 5) => {
+  const handleApplyAiTeamsToGame = (regInningsChoice = 5, zoneModeChoice = state.zoneMode) => {
     if (!aiResult) return;
     const regInnings = regInningsChoice === 7 ? 7 : 5;
     const teamAIds = aiResult.teamA.members.map((m) => m.id);
@@ -3595,6 +3678,7 @@ export default function App() {
         activePitcherId: starterB,
         regulationInnings: regInnings,
         maxExtraInnings: 7,
+        zoneMode: zoneModeChoice === 'strikezone' ? 'strikezone' : 'catcher',
         gameStarted: true,
         inning: 1,
         isBottom: false,
@@ -3662,7 +3746,12 @@ export default function App() {
   };
 
   const handleCopyStatCard = (player) => {
-    const text = `[스탯로그 스탯 카드]\n${player.name} #${player.jerseyNumber} (${POSITION_KO[player.position]})\n타자: 타율 ${formatAvg(player.batterStats.avg)} | 출루율 ${formatAvg(player.batterStats.obp)} | OPS ${formatOps(player.batterStats.ops)} | 홈런 ${player.batterStats.hr} | 타점 ${player.batterStats.rbi}\n투수: ERA ${formatEra(player.pitcherStats.era, player.pitcherRaw.pitchingOuts, player.pitcherRaw.earnedRuns)} | ${player.pitcherStats.wins}-${player.pitcherStats.losses} | 이닝 ${player.pitcherStats.ip} | 탈삼진 ${player.pitcherStats.so}`;
+    const isSz = statZoneFilter === 'strikezone';
+    const bSt = isSz ? player.szBatterStats : player.batterStats;
+    const pSt = isSz ? player.szPitcherStats : player.pitcherStats;
+    const pRaw = isSz ? player.szPitcherRaw : player.pitcherRaw;
+    const modeTag = isSz ? 'S존 기구' : '포수 경기';
+    const text = `[스탯로그 스탯 카드 · ${modeTag}]\n${player.name} #${player.jerseyNumber} (${POSITION_KO[player.position]})\n타자: 타율 ${formatAvg(bSt.avg)} | 출루율 ${formatAvg(bSt.obp)} | OPS ${formatOps(bSt.ops)} | 홈런 ${bSt.hr} | 타점 ${bSt.rbi}\n투수: ERA ${formatEra(pSt.era, pRaw.pitchingOuts, pRaw.earnedRuns)} | ${pSt.wins}-${pSt.losses} | 이닝 ${pSt.ip} | 탈삼진 ${pSt.so}`;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text);
@@ -3681,6 +3770,21 @@ export default function App() {
   };
 
   const statPlayer = playerMap[selectedStatPlayerId] || state.players[0] || null;
+  const activeStatBatter = statPlayer
+    ? statZoneFilter === 'strikezone'
+      ? statPlayer.szBatterStats
+      : statPlayer.batterStats
+    : null;
+  const activeStatPitcher = statPlayer
+    ? statZoneFilter === 'strikezone'
+      ? statPlayer.szPitcherStats
+      : statPlayer.pitcherStats
+    : null;
+  const activeStatPitcherRaw = statPlayer
+    ? statZoneFilter === 'strikezone'
+      ? statPlayer.szPitcherRaw
+      : statPlayer.pitcherRaw
+    : null;
 
   const renderAvatar = (player, sizeClass = 'w-10 h-10 text-sm') => {
     if (player?.avatarUrl) {
@@ -4255,14 +4359,24 @@ export default function App() {
                       </>
                     )}
                   </button>
+                  <span
+                    className={`ml-auto px-2 py-1 rounded-full text-[10px] font-black border whitespace-nowrap shrink-0 ${
+                      state.zoneMode === 'strikezone'
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {state.zoneMode === 'strikezone' ? 'S존 기구' : '포수'}
+                  </span>
                   <button
                     type="button"
                     onClick={() => {
                       setSelectedStartInnings(currentRegInnings);
+                      setSelectedStartZoneMode(state.zoneMode || 'catcher');
                       setStartGameFromAi(false);
                       setShowStartGameModal(true);
                     }}
-                    className="ml-auto px-2.5 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-[11px] font-black flex items-center gap-1 shadow transition active:scale-95 whitespace-nowrap shrink-0"
+                    className="px-2.5 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-[11px] font-black flex items-center gap-1 shadow transition active:scale-95 whitespace-nowrap shrink-0"
                   >
                     <Activity className="w-3 h-3" />
                     경기 시작
@@ -5060,6 +5174,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setSelectedStartInnings(currentRegInnings);
+                      setSelectedStartZoneMode(state.zoneMode || 'catcher');
                       setStartGameFromAi(Boolean(aiResult));
                       setShowStartGameModal(true);
                     }}
@@ -5839,6 +5954,32 @@ export default function App() {
           {/* ================= TAB 5: 선수 스탯 ================= */}
           {activeTab === 'stats' && statPlayer && (
             <>
+              {/* Separated Record Mode Toggle (포수 경기 | S존 기구) */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-1.5 grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setStatZoneFilter('catcher')}
+                  className={`py-2 rounded-xl text-xs font-black transition ${
+                    statZoneFilter === 'catcher'
+                      ? 'bg-emerald-500 text-slate-950 shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  포수 경기 기록
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStatZoneFilter('strikezone')}
+                  className={`py-2 rounded-xl text-xs font-black transition ${
+                    statZoneFilter === 'strikezone'
+                      ? 'bg-amber-400 text-slate-950 shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  S존 기구 기록
+                </button>
+              </div>
+
               {/* Horizontal Scrollable Player Chips */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
                 {state.players.map((p) => (
@@ -5940,15 +6081,15 @@ export default function App() {
                 {statViewMode === 'batter' ? (
                   <div className="grid grid-cols-3 gap-3">
                     {[
-                      { label: '타율', value: formatAvg(statPlayer.batterStats.avg), accent: true },
-                      { label: '출루율', value: formatAvg(statPlayer.batterStats.obp) },
-                      { label: 'OPS', value: formatOps(statPlayer.batterStats.ops), accent: true },
-                      { label: '안타수', value: String(statPlayer.batterStats.hits) },
-                      { label: '홈런', value: String(statPlayer.batterStats.hr) },
-                      { label: '도루', value: String(statPlayer.batterStats.sb) },
-                      { label: '타점', value: String(statPlayer.batterStats.rbi) },
-                      { label: '득점', value: String(statPlayer.batterStats.runs) },
-                      { label: 'WAR', value: formatDec2(statPlayer.batterStats.war), accent: true },
+                      { label: '타율', value: formatAvg(activeStatBatter.avg), accent: true },
+                      { label: '출루율', value: formatAvg(activeStatBatter.obp) },
+                      { label: 'OPS', value: formatOps(activeStatBatter.ops), accent: true },
+                      { label: '안타수', value: String(activeStatBatter.hits) },
+                      { label: '홈런', value: String(activeStatBatter.hr) },
+                      { label: '도루', value: String(activeStatBatter.sb) },
+                      { label: '타점', value: String(activeStatBatter.rbi) },
+                      { label: '득점', value: String(activeStatBatter.runs) },
+                      { label: 'WAR', value: formatDec2(activeStatBatter.war), accent: true },
                     ].map((cell) => (
                       <div
                         key={cell.label}
@@ -5971,26 +6112,26 @@ export default function App() {
                       {
                         label: 'ERA',
                         value: formatEra(
-                          statPlayer.pitcherStats.era,
-                          statPlayer.pitcherRaw.pitchingOuts,
-                          statPlayer.pitcherRaw.earnedRuns
+                          activeStatPitcher.era,
+                          activeStatPitcherRaw.pitchingOuts,
+                          activeStatPitcherRaw.earnedRuns
                         ),
                         accent: true,
                       },
                       {
                         label: '승-패',
-                        value: `${statPlayer.pitcherStats.wins}-${statPlayer.pitcherStats.losses}`,
+                        value: `${activeStatPitcher.wins}-${activeStatPitcher.losses}`,
                       },
-                      { label: '이닝수', value: statPlayer.pitcherStats.ip, accent: true },
-                      { label: '탈삼진수', value: String(statPlayer.pitcherStats.so) },
-                      { label: '볼넷수', value: String(statPlayer.pitcherStats.bb) },
-                      { label: '피OPS', value: formatOps(statPlayer.pitcherStats.oppOps) },
-                      { label: 'WHIP', value: formatDec2(statPlayer.pitcherStats.whip), accent: true },
-                      { label: 'K/9', value: formatDec2(statPlayer.pitcherStats.k9) },
-                      { label: 'BB/9', value: formatDec2(statPlayer.pitcherStats.bb9) },
-                      { label: '홀드', value: String(statPlayer.pitcherStats.holds || 0) },
-                      { label: '세이브', value: String(statPlayer.pitcherStats.saves || 0), accent: true },
-                      { label: '자책점', value: String(statPlayer.pitcherStats.er || 0) },
+                      { label: '이닝수', value: activeStatPitcher.ip, accent: true },
+                      { label: '탈삼진수', value: String(activeStatPitcher.so) },
+                      { label: '볼넷수', value: String(activeStatPitcher.bb) },
+                      { label: '피OPS', value: formatOps(activeStatPitcher.oppOps) },
+                      { label: 'WHIP', value: formatDec2(activeStatPitcher.whip), accent: true },
+                      { label: 'K/9', value: formatDec2(activeStatPitcher.k9) },
+                      { label: 'BB/9', value: formatDec2(activeStatPitcher.bb9) },
+                      { label: '홀드', value: String(activeStatPitcher.holds || 0) },
+                      { label: '세이브', value: String(activeStatPitcher.saves || 0), accent: true },
+                      { label: '자책점', value: String(activeStatPitcher.er || 0) },
                     ].map((cell) => (
                       <div
                         key={cell.label}
@@ -6015,7 +6156,9 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Trophy className="w-3.5 h-3.5 text-amber-400" />
-                    <span className="text-xs font-black text-slate-100">시즌 랭킹</span>
+                    <span className="text-xs font-black text-slate-100">
+                      시즌 랭킹 ({statZoneFilter === 'strikezone' ? 'S존 기구' : '포수 경기'})
+                    </span>
                   </div>
                   <div className="inline-flex rounded-full bg-slate-950 border border-slate-800 p-0.5 text-[10px]">
                     <button
@@ -6038,7 +6181,7 @@ export default function App() {
                           : 'text-slate-400'
                       }`}
                     >
-                      완료 경기 ({(state.completedGames || []).length})
+                      완료 경기 ({filteredCompletedGames.length})
                     </button>
                   </div>
                 </div>
@@ -6261,7 +6404,7 @@ export default function App() {
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-black text-slate-50 flex items-center gap-1.5">
                   <Activity className="w-4 h-4 text-emerald-400" />
-                  경기 시작 설정 (이닝 선택)
+                  경기 시작 설정
                 </h3>
                 <button
                   type="button"
@@ -6303,6 +6446,35 @@ export default function App() {
                   <div className="text-[11px] text-slate-400 mt-1">연장 없음 (7회 종료)</div>
                 </button>
               </div>
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-300">경기 방식 (기록 분리)</div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStartZoneMode('catcher')}
+                    className={`p-3 rounded-xl border text-left transition ${
+                      selectedStartZoneMode === 'catcher'
+                        ? 'bg-emerald-500/15 border-emerald-400 text-emerald-200 shadow'
+                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-sm font-black">포수 경기</div>
+                    <div className="text-[11px] text-slate-400 mt-1">일반 포수 기록</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStartZoneMode('strikezone')}
+                    className={`p-3 rounded-xl border text-left transition ${
+                      selectedStartZoneMode === 'strikezone'
+                        ? 'bg-amber-500/15 border-amber-400 text-amber-200 shadow'
+                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="text-sm font-black">S존 기구</div>
+                    <div className="text-[11px] text-slate-400 mt-1">별도 분리 기록</div>
+                  </button>
+                </div>
+              </div>
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
                   type="button"
@@ -6316,10 +6488,10 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleStartConfiguredGame(selectedStartInnings)}
+                  onClick={() => handleStartConfiguredGame(selectedStartInnings, selectedStartZoneMode)}
                   className="py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs shadow"
                 >
-                  {selectedStartInnings}이닝 경기 시작
+                  {selectedStartZoneMode === 'strikezone' ? 'S존 ' : ''}{selectedStartInnings}이닝 시작
                 </button>
               </div>
             </div>
@@ -7695,22 +7867,22 @@ export default function App() {
                 <div>
                   <div className="text-[10px] text-slate-400">타율</div>
                   <div className="text-sm font-black text-emerald-400">
-                    {formatAvg(statPlayer.batterStats.avg)}
+                    {formatAvg(activeStatBatter.avg)}
                   </div>
                 </div>
                 <div>
                   <div className="text-[10px] text-slate-400">OPS</div>
                   <div className="text-sm font-black text-slate-50">
-                    {formatOps(statPlayer.batterStats.ops)}
+                    {formatOps(activeStatBatter.ops)}
                   </div>
                 </div>
                 <div>
                   <div className="text-[10px] text-slate-400">ERA</div>
                   <div className="text-sm font-black text-amber-400">
                     {formatEra(
-                      statPlayer.pitcherStats.era,
-                      statPlayer.pitcherRaw.pitchingOuts,
-                      statPlayer.pitcherRaw.earnedRuns
+                      activeStatPitcher.era,
+                      activeStatPitcherRaw.pitchingOuts,
+                      activeStatPitcherRaw.earnedRuns
                     )}
                   </div>
                 </div>
