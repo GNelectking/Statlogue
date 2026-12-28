@@ -43,7 +43,9 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.2';
+const APP_VERSION = 'Beta 1.9.4';
+const QUALIFIED_MIN_PA = 10;
+const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
 const VALID_POSITIONS = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH'];
 const POSITION_KO = {
@@ -298,10 +300,11 @@ class PitcherDecisionEngine {
     this.rule917bMinRelieverOuts = options.rule917bMinRelieverOuts ?? 9; // 3.0 IP
   }
 
-  evaluateGame({ events = [], finalAwayScore = 0, finalHomeScore = 0, scheduledInnings }) {
+  evaluateGame({ events = [], finalAwayScore = 0, finalHomeScore = 0, scheduledInnings, isColdGame = false }) {
     const targetInnings = scheduledInnings || this.scheduledInnings;
-    const minStarterInnings = targetInnings <= 5 ? 3 : targetInnings <= 7 ? 4 : 5;
-    const minStarterOuts = minStarterInnings * 3; // 5이닝 경기: 3이닝(9아웃), 7이닝 경기: 4이닝(12아웃), 9이닝 경기: 5이닝(15아웃)
+    const baseStarterInnings = targetInnings <= 5 ? 3 : targetInnings <= 7 ? 4 : 5;
+    const minStarterInnings = isColdGame ? Math.max(1, baseStarterInnings - 1) : baseStarterInnings;
+    const minStarterOuts = minStarterInnings * 3; // 정규: 5이닝→3IP, 7이닝→4IP / 콜드게임(1이닝 완화): 5이닝→2IP, 7이닝→3IP
 
     // Edge Case 3: Tie game -> both Win & Loss are null
     if (finalAwayScore === finalHomeScore) {
@@ -468,7 +471,7 @@ class PitcherDecisionEngine {
             )}이닝 무실점 호투 구원 투수에게 승리 부여`;
           } else {
             winningPitcherId = pitcherOfRecord.pitcherId;
-            reasonLog = `선발 ${formatIP(pitcherOfRecord.outs)}이닝 투구(${pitcherOfRecord.runs}실점)로 ${minStarterInnings}이닝 요건 충족 및 리드 유지`;
+            reasonLog = `선발 ${formatIP(pitcherOfRecord.outs)}이닝 투구(${pitcherOfRecord.runs}실점)로 ${isColdGame ? '콜드게임 ' : ''}${minStarterInnings}이닝 요건 충족 및 리드 유지`;
           }
         } else {
           // Starter < 5 innings -> Most Effective Relief Pitcher
@@ -833,6 +836,19 @@ function createEmptyPitcherRaw() {
   };
 }
 
+function capturePreGameStatsSnapshot(players = []) {
+  const snap = {};
+  players.forEach((p) => {
+    snap[p.id] = {
+      batterRaw: { ...(p.batterRaw || createEmptyBatterRaw()) },
+      pitcherRaw: { ...(p.pitcherRaw || createEmptyPitcherRaw()) },
+      szBatterRaw: { ...(p.szBatterRaw || createEmptyBatterRaw()) },
+      szPitcherRaw: { ...(p.szPitcherRaw || createEmptyPitcherRaw()) },
+    };
+  });
+  return snap;
+}
+
 function deriveStatsFromRaw(bRaw, pRaw) {
   const b = bRaw || createEmptyBatterRaw();
   const p = pRaw || createEmptyPitcherRaw();
@@ -1083,6 +1099,7 @@ function createInitialState() {
     oppDedicatedPitcherId: defaultOppPitcher?.id || '',
     regulationInnings: REGULATION_INNINGS,
     zoneMode: 'catcher', // 'catcher' | 'strikezone'
+    preGamePlayerStats: capturePreGameStatsSnapshot(players),
     maxExtraInnings: MAX_EXTRA_INNINGS,
     gameStarted: false,
     inning: 1,
@@ -1218,6 +1235,7 @@ export default function App() {
   const [showBackupModal, setShowBackupModal] = useState(false);
   const [restoreJsonText, setRestoreJsonText] = useState('');
   const [showResetGameModal, setShowResetGameModal] = useState(false);
+  const [showColdGameModal, setShowColdGameModal] = useState(false);
   const [showPitcherModal, setShowPitcherModal] = useState(false);
   const [showLineupModal, setShowLineupModal] = useState(false);
   const [lineupModalTeam, setLineupModalTeam] = useState('our');
@@ -1679,7 +1697,8 @@ export default function App() {
   };
 
   // Core Game-End Reset helper (keeps career stats!)
-  const buildGameEndResetState = (prev, updatedPlayers, title, finalAway, finalHome) => {
+  const buildGameEndResetState = (prev, updatedPlayers, title, finalAway, finalHome, options = {}) => {
+    const isColdGame = Boolean(options.isColdGame);
     const firstOppPitcher =
       updatedPlayers.find((p) => p.id === prev.oppDedicatedPitcherId)?.id ||
       updatedPlayers.find((p) => p.team === 'opponent' && p.pitcherEligible)?.id ||
@@ -1697,6 +1716,7 @@ export default function App() {
       events: prev.decisionEvents || [],
       finalAwayScore: finalAway,
       finalHomeScore: finalHome,
+      isColdGame,
     });
 
     const gameZoneMode = prev.zoneMode === 'strikezone' ? 'strikezone' : 'catcher';
@@ -1772,7 +1792,9 @@ export default function App() {
       inningWalks: 0,
       virtualOuts: 0,
       pitcherGameRuns: {},
+      gameTimeline: [],
       gameHistoryStack: [],
+      preGamePlayerStats: capturePreGameStatsSnapshot(finalPlayers),
       completedGames: [newCompletedGame, ...(prev.completedGames || [])],
     };
   };
@@ -1784,6 +1806,15 @@ export default function App() {
 
     const regInnings = prev.regulationInnings === 7 ? 7 : 5;
     const maxInnings = 7;
+
+    // Automatic 10-run Mercy Rule (5이닝: 3회말 이후, 7이닝: 4회말 이후 10점차 이상)
+    const coldMinInning = regInnings === 7 ? 4 : 3;
+    if (currentInning >= coldMinInning && !wasBottom && prev.homeScore - prev.awayScore >= 10) {
+      return buildGameEndResetState(prev, updatedPlayers, '자동 콜드게임 (10점차)', prev.awayScore, prev.homeScore, { isColdGame: true });
+    }
+    if (currentInning >= coldMinInning && wasBottom && Math.abs(prev.awayScore - prev.homeScore) >= 10) {
+      return buildGameEndResetState(prev, updatedPlayers, '자동 콜드게임 (10점차)', prev.awayScore, prev.homeScore, { isColdGame: true });
+    }
 
     // Dynamic 5-inning (max 7 extra) or 7-inning (no extra) game-end rules at 3 outs
     if (currentInning >= regInnings && !wasBottom && prev.homeScore > prev.awayScore) {
@@ -2294,16 +2325,34 @@ export default function App() {
       }
       const combinedDecisionEvents = [...(prev.decisionEvents || []), ...newDecisionEvs];
 
+      const ensuredPreGameStats =
+        prev.preGamePlayerStats && Object.keys(prev.preGamePlayerStats).length > 0 && (prev.gameTimeline?.length || 0) > 0
+          ? prev.preGamePlayerStats
+          : capturePreGameStatsSnapshot(prev.players);
+
       // Walk-off check: Bottom of regulation+ and Home takes lead
       if (prev.inning >= regInnings && prev.isBottom && nextHome > nextAway) {
         const resetState = buildGameEndResetState(
-          { ...prev, gameTimeline: updatedTimeline, softWarnings: nextSoftWarnings, decisionEvents: combinedDecisionEvents },
+          { ...prev, gameTimeline: updatedTimeline, softWarnings: nextSoftWarnings, decisionEvents: combinedDecisionEvents, preGamePlayerStats: ensuredPreGameStats },
           recomputedPlayers,
           '끝내기',
           nextAway,
           nextHome
         );
         return resetState;
+      }
+
+      // Immediate 10-run Auto Cold Game check: Bottom of coldMinInning+ (5이닝→3회말, 7이닝→4회말) and Home leads by 10+
+      const coldMinInning = regInnings === 7 ? 4 : 3;
+      if (prev.inning >= coldMinInning && prev.isBottom && nextHome - nextAway >= 10) {
+        return buildGameEndResetState(
+          { ...prev, gameTimeline: updatedTimeline, softWarnings: nextSoftWarnings, decisionEvents: combinedDecisionEvents, preGamePlayerStats: ensuredPreGameStats },
+          recomputedPlayers,
+          '자동 콜드게임 (10점차)',
+          nextAway,
+          nextHome,
+          { isColdGame: true }
+        );
       }
 
       const intermediate = {
@@ -2341,6 +2390,7 @@ export default function App() {
           return { pitchCount: updatedCount, pitcherPitchCounts: nextCounts };
         })(),
         pitcherGameRuns: nextPitcherGameRuns,
+        preGamePlayerStats: ensuredPreGameStats,
         gameTimeline: updatedTimeline,
         softWarnings: nextSoftWarnings,
         re24Events: [...(prev.re24Events || []), ...newRe24Runs],
@@ -2793,10 +2843,123 @@ export default function App() {
         gameTimeline: [],
         softWarnings: [],
         gameHistoryStack: [],
+        preGamePlayerStats: capturePreGameStatsSnapshot(prev.players),
       };
     });
     setShowResetGameModal(false);
     showToast('현재 경기가 초기화되었습니다 (선수 누적 기록 유지)', 'amber');
+  };
+
+  // Manual Cold Game (기록 인정 — 선발 승리 요건 1이닝 완화 적용)
+  const handleManualColdGame = () => {
+    setState((prev) =>
+      buildGameEndResetState(
+        prev,
+        prev.players,
+        '콜드게임 종료',
+        prev.awayScore,
+        prev.homeScore,
+        { isColdGame: true }
+      )
+    );
+    setShowColdGameModal(false);
+    showToast('콜드게임으로 경기가 종료되고 기록이 반영되었습니다', 'emerald');
+  };
+
+  // Manual No-Game (기록 미인정 — 이번 경기 누적 스탯 롤백, 선수 명단/사진 유지)
+  const handleManualNoGame = () => {
+    setState((prev) => {
+      const preSnap = prev.preGamePlayerStats;
+      const restoredPlayers =
+        preSnap && Object.keys(preSnap).length > 0
+          ? prev.players.map((p) => {
+              const saved = preSnap[p.id];
+              if (!saved) {
+                return computeDerivedStats({
+                  ...p,
+                  batterRaw: createEmptyBatterRaw(),
+                  pitcherRaw: createEmptyPitcherRaw(),
+                  szBatterRaw: createEmptyBatterRaw(),
+                  szPitcherRaw: createEmptyPitcherRaw(),
+                });
+              }
+              return computeDerivedStats({
+                ...p,
+                batterRaw: { ...saved.batterRaw },
+                pitcherRaw: { ...saved.pitcherRaw },
+                szBatterRaw: { ...saved.szBatterRaw },
+                szPitcherRaw: { ...saved.szPitcherRaw },
+              });
+            })
+          : prev.players;
+
+      const firstOppPitcher =
+        restoredPlayers.find((p) => p.id === prev.oppDedicatedPitcherId)?.id ||
+        restoredPlayers.find((p) => p.team === 'opponent' && p.pitcherEligible)?.id ||
+        restoredPlayers.find((p) => p.team === 'opponent')?.id ||
+        '';
+      const firstOurPitcher =
+        restoredPlayers.find((p) => p.id === prev.ourDedicatedPitcherId)?.id ||
+        restoredPlayers.find((p) => p.team === 'our' && p.pitcherEligible)?.id ||
+        restoredPlayers.find((p) => p.team === 'our')?.id ||
+        '';
+
+      return {
+        ...prev,
+        players: restoredPlayers,
+        preGamePlayerStats: capturePreGameStatsSnapshot(restoredPlayers),
+        inning: 1,
+        isBottom: false,
+        outs: 0,
+        balls: 0,
+        strikes: 0,
+        bases: { first: null, second: null, third: null },
+        awayScore: 0,
+        homeScore: 0,
+        inningScores: { away: {}, home: {} },
+        teamHits: { away: 0, home: 0 },
+        teamErrors: { away: 0, home: 0 },
+        teamWalks: { away: 0, home: 0 },
+        activePitcherId: firstOppPitcher,
+        ourCurrentPitcherId: firstOurPitcher,
+        oppCurrentPitcherId: firstOppPitcher,
+        ourBatterIndex: 0,
+        oppBatterIndex: 0,
+        pitchCount: 0,
+        pitcherPitchCounts: {},
+        inningWalks: 0,
+        virtualOuts: 0,
+        pitcherGameRuns: {},
+        gameTimeline: [],
+        softWarnings: [],
+        gameHistoryStack: [],
+        re24Events: [
+          {
+            type: 'INNING_START',
+            pitcherId: firstOppPitcher,
+            pitcherName: restoredPlayers.find((x) => x.id === firstOppPitcher)?.name || '투수',
+          },
+        ],
+        decisionEvents: [
+          {
+            type: 'PITCHER_ENTER',
+            defendingTeam: 'home',
+            pitcherId: firstOppPitcher,
+            pitcherName: restoredPlayers.find((x) => x.id === firstOppPitcher)?.name || '투수',
+            inning: 1,
+          },
+          {
+            type: 'PITCHER_ENTER',
+            defendingTeam: 'away',
+            pitcherId: firstOurPitcher,
+            pitcherName: restoredPlayers.find((x) => x.id === firstOurPitcher)?.name || '투수',
+            inning: 1,
+          },
+        ],
+      };
+    });
+    setShowColdGameModal(false);
+    showToast('노게임 처리되었습니다 (이번 경기 기록이 취소되었습니다)', 'amber');
   };
 
   // Start a new game with selected inning format (5 innings w/ max 7 extra OR 7 innings w/ no extra)
@@ -2858,6 +3021,7 @@ export default function App() {
         gameTimeline: [],
         softWarnings: [],
         gameHistoryStack: [],
+        preGamePlayerStats: capturePreGameStatsSnapshot(prev.players),
         re24Events: [
           {
             type: 'INNING_START',
@@ -3435,7 +3599,9 @@ export default function App() {
       return eligible.reduce((best, cur) => (cur[key] > best[key] ? cur : best), eligible[0]);
     };
     const pickMinEra = (list) => {
-      const eligible = list.filter((r) => r.pitchingOuts > 0 && Number.isFinite(r.era));
+      const eligible = list.filter(
+        (r) => r.pitchingOuts >= QUALIFIED_MIN_PITCHING_OUTS && Number.isFinite(r.era)
+      );
       if (eligible.length === 0) return null;
       return eligible.reduce(
         (best, cur) =>
@@ -3446,9 +3612,9 @@ export default function App() {
       );
     };
 
-    const avgLeader = pickMax(rows, 'avg', (r) => r.ab > 0);
-    const obpLeader = pickMax(rows, 'obp', (r) => r.pa > 0);
-    const opsLeader = pickMax(rows, 'ops', (r) => r.pa > 0);
+    const avgLeader = pickMax(rows, 'avg', (r) => r.pa >= QUALIFIED_MIN_PA && r.ab > 0);
+    const obpLeader = pickMax(rows, 'obp', (r) => r.pa >= QUALIFIED_MIN_PA);
+    const opsLeader = pickMax(rows, 'ops', (r) => r.pa >= QUALIFIED_MIN_PA);
     const eraLeader = pickMinEra(rows);
     const winsLeader = pickMax(rows, 'wins', (r) => r.wins > 0);
     const ipLeader = pickMax(rows, 'pitchingOuts', (r) => r.pitchingOuts > 0);
@@ -3701,6 +3867,7 @@ export default function App() {
         pitcherGameRuns: {},
         gameTimeline: [],
         gameHistoryStack: [],
+        preGamePlayerStats: capturePreGameStatsSnapshot(updatedPlayers),
         re24Events: [
           {
             type: 'INNING_START',
@@ -4383,34 +4550,42 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
                     disabled={state.gameHistoryStack.length === 0}
                     onClick={handleUndo}
-                    className={`px-3 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 border transition ${
+                    className={`px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 border transition whitespace-nowrap ${
                       state.gameHistoryStack.length === 0
                         ? 'bg-slate-950/60 border-slate-800 text-slate-600 cursor-not-allowed'
                         : 'bg-slate-800/80 hover:bg-slate-700 border-slate-700 text-slate-200'
                     }`}
                   >
-                    <Undo2 className="w-3.5 h-3.5 text-amber-400/80" />
+                    <Undo2 className="w-3 h-3 text-amber-400/80" />
                     되돌리기
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowPitcherModal(true)}
-                    className="px-3 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-300 transition"
+                    className="px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-300 transition whitespace-nowrap"
                   >
-                    <UserPlus className="w-3.5 h-3.5" />
+                    <UserPlus className="w-3 h-3" />
                     투수 교체
                   </button>
                   <button
                     type="button"
-                    onClick={() => setShowResetGameModal(true)}
-                    className="px-3 py-1.5 rounded-full text-xs font-bold flex items-center gap-1.5 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-400 transition"
+                    onClick={() => setShowColdGameModal(true)}
+                    className="px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 transition whitespace-nowrap"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <AlertTriangle className="w-3 h-3" />
+                    콜드게임
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowResetGameModal(true)}
+                    className="px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-400 transition whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3 h-3" />
                     초기화
                   </button>
                 </div>
@@ -6186,6 +6361,10 @@ export default function App() {
                   </div>
                 </div>
 
+                <div className="text-[10px] text-slate-400">
+                  규정 타석 {QUALIFIED_MIN_PA}타석 이상 (타율·출루·OPS) · 규정 이닝 3이닝 이상 (ERA)
+                </div>
+
                 <div className="grid grid-cols-3 gap-2">
                   {seasonTitleLeaders.map((item) => (
                     <button
@@ -7028,6 +7207,85 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* Cold Game / No-Game Choice Modal */}
+        {showColdGameModal && (() => {
+          const coldMinInning = currentRegInnings === 7 ? 4 : 3;
+          const isOfficialInningReached = state.inning >= coldMinInning;
+          const coldStarterMinIp = currentRegInnings === 7 ? 3 : 2;
+          return (
+            <div className="fixed inset-0 z-50 bg-slate-950/85 flex items-center justify-center p-4">
+              <div className="w-full max-w-[370px] bg-slate-900 border border-amber-500/50 rounded-2xl p-4 space-y-3.5 shadow-2xl">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-black text-amber-300 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    경기 조기 종료 (콜드게임)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowColdGameModal(false)}
+                    className="p-1 text-slate-400 hover:text-slate-100"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-400 font-semibold">현재 진행</span>
+                    <span className="font-black text-slate-100">
+                      {state.inning}회{state.isBottom ? '말' : '초'} · 우리팀 {state.awayScore} : {state.homeScore} 상대팀
+                    </span>
+                  </div>
+                  <div
+                    className={`text-[11px] font-bold px-2.5 py-1.5 rounded-lg border ${
+                      isOfficialInningReached
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                    }`}
+                  >
+                    {isOfficialInningReached
+                      ? `정식 경기 성립 기준 충족 (${currentRegInnings}이닝 경기 · ${coldMinInning}회 이상)`
+                      : `정식 경기 성립 기준 미달 (${coldMinInning}회 미만) — 노게임 권장`}
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  이번 경기를 <strong className="text-amber-300">노게임(기록 취소)</strong>으로 처리할지,{' '}
+                  <strong className="text-emerald-300">콜드게임(기록 인정)</strong>으로 마감할지 선택하세요.
+                  <br />
+                  <span className="text-slate-400">
+                    ※ 기록 인정 시 선발 승리 요건은 1이닝 완화된 {coldStarterMinIp}이닝으로 적용됩니다.
+                  </span>
+                </p>
+
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={handleManualColdGame}
+                    className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs transition"
+                  >
+                    기록으로 인정 (콜드게임 종료 · 선발 {coldStarterMinIp}이닝 기준)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleManualNoGame}
+                    className="w-full py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-extrabold text-xs transition"
+                  >
+                    노게임 처리 (이번 경기 기록 전부 취소)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowColdGameModal(false)}
+                    className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition"
+                  >
+                    취소 (경기 계속 진행)
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Reset Game Confirmation Modal */}
         {showResetGameModal && (
