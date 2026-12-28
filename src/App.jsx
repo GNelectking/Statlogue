@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.4';
+const APP_VERSION = 'Beta 1.9.5';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -936,6 +936,132 @@ function computeDerivedStats(player) {
   };
 }
 
+// Automatic Tier Calculator (포수 경기 기준, 규정 타석 10타석 / 규정 이닝 3이닝 충족 시 자동 갱신)
+// 100점 만점 = 투수(ERA) 60점 + 타자(OPS) 40점
+// 85점 이상 S / 70점 이상 A / 40점 이상 B / 40점 미만 C
+// 백분위 구간(상위 15% S / 15~40% A / 40~80% B / 하위 20% C)에 맞춰 점수 매핑
+function mapPercentileToScore(pct, maxPoints) {
+  const clamped = Math.max(0, Math.min(1, pct));
+  if (clamped >= 0.85) {
+    // Top 15% -> 85% ~ 100% of maxPoints
+    return maxPoints * (0.85 + ((clamped - 0.85) / 0.15) * 0.15);
+  }
+  if (clamped >= 0.6) {
+    // Top 15~40% -> 70% ~ 85% of maxPoints
+    return maxPoints * (0.7 + ((clamped - 0.6) / 0.25) * 0.15);
+  }
+  if (clamped >= 0.2) {
+    // Top 40~80% -> 40% ~ 70% of maxPoints
+    return maxPoints * (0.4 + ((clamped - 0.2) / 0.4) * 0.3);
+  }
+  // Bottom 20% -> 0% ~ 40% of maxPoints
+  return maxPoints * ((clamped / 0.2) * 0.4);
+}
+
+function mapOpsFallbackScore(ops) {
+  // 40점 만점 (절대 기준 fallback: 규정 타자 4명 미만일 때)
+  if (ops >= 1.0) return Math.min(40, 34 + ((ops - 1.0) / 0.3) * 6);
+  if (ops >= 0.8) return 28 + ((ops - 0.8) / 0.2) * 6;
+  if (ops >= 0.65) return 16 + ((ops - 0.65) / 0.15) * 12;
+  return Math.max(0, (ops / 0.65) * 16);
+}
+
+function mapEraFallbackScore(era) {
+  // 60점 만점 (절대 기준 fallback: 규정 투수 4명 미만일 때)
+  if (!Number.isFinite(era)) return 0;
+  if (era <= 2.5) return Math.min(60, 51 + ((2.5 - Math.max(0, era)) / 2.5) * 9);
+  if (era <= 4.5) return 42 + ((4.5 - era) / 2.0) * 9;
+  if (era <= 6.5) return 24 + ((6.5 - era) / 2.0) * 18;
+  return Math.max(0, 24 - ((era - 6.5) / 4.0) * 24);
+}
+
+function scoreToTier(totalScore) {
+  if (totalScore >= 85) return 'S';
+  if (totalScore >= 70) return 'A';
+  if (totalScore >= 40) return 'B';
+  return 'C';
+}
+
+function applyAutoTiers(players = []) {
+  // 포수 경기 기준 규정 충족 선수 풀
+  const qualBatters = players.filter((p) => (p.batterRaw?.pa || 0) >= QUALIFIED_MIN_PA);
+  const qualPitchers = players.filter(
+    (p) => (p.pitcherRaw?.pitchingOuts || 0) >= QUALIFIED_MIN_PITCHING_OUTS
+  );
+
+  // 타자 OPS 백분위 (높을수록 상위)
+  const batterScoreMap = {};
+  if (qualBatters.length >= 4) {
+    const sorted = [...qualBatters].sort((a, b) => (a.batterStats?.ops || 0) - (b.batterStats?.ops || 0));
+    const n = sorted.length;
+    sorted.forEach((p, idx) => {
+      const pct = n > 1 ? idx / (n - 1) : 0.75;
+      batterScoreMap[p.id] = mapPercentileToScore(pct, 40);
+    });
+  } else {
+    qualBatters.forEach((p) => {
+      batterScoreMap[p.id] = mapOpsFallbackScore(p.batterStats?.ops || 0);
+    });
+  }
+
+  // 투수 ERA 백분위 (낮을수록 상위)
+  const pitcherScoreMap = {};
+  if (qualPitchers.length >= 4) {
+    const sorted = [...qualPitchers].sort((a, b) => {
+      const ea = Number.isFinite(a.pitcherStats?.era) ? a.pitcherStats.era : 999;
+      const eb = Number.isFinite(b.pitcherStats?.era) ? b.pitcherStats.era : 999;
+      return eb - ea; // 높은 ERA가 앞(0), 낮은 ERA가 뒤(1)
+    });
+    const n = sorted.length;
+    sorted.forEach((p, idx) => {
+      const pct = n > 1 ? idx / (n - 1) : 0.75;
+      pitcherScoreMap[p.id] = mapPercentileToScore(pct, 60);
+    });
+  } else {
+    qualPitchers.forEach((p) => {
+      pitcherScoreMap[p.id] = mapEraFallbackScore(p.pitcherStats?.era ?? 99);
+    });
+  }
+
+  return players.map((p) => {
+    const hasB = batterScoreMap[p.id] !== undefined;
+    const hasP = pitcherScoreMap[p.id] !== undefined;
+    if (!hasB && !hasP) {
+      return {
+        ...p,
+        autoTierActive: false,
+        autoTierScore: null,
+        autoTierBreakdown: null,
+      };
+    }
+
+    let totalScore = 0;
+    let pitchPts = null;
+    let batPts = null;
+
+    if (hasP && hasB) {
+      pitchPts = Number(pitcherScoreMap[p.id].toFixed(1));
+      batPts = Number(batterScoreMap[p.id].toFixed(1));
+      totalScore = Number((pitchPts + batPts).toFixed(1));
+    } else if (hasP) {
+      pitchPts = Number(pitcherScoreMap[p.id].toFixed(1));
+      totalScore = Number(((pitcherScoreMap[p.id] / 60) * 100).toFixed(1));
+    } else {
+      batPts = Number(batterScoreMap[p.id].toFixed(1));
+      totalScore = Number(((batterScoreMap[p.id] / 40) * 100).toFixed(1));
+    }
+
+    const nextTier = scoreToTier(totalScore);
+    return {
+      ...p,
+      tier: nextTier,
+      autoTierActive: true,
+      autoTierScore: totalScore,
+      autoTierBreakdown: { pitchPts, batPts },
+    };
+  });
+}
+
 function makeZeroPlayer({ id, name, jerseyNumber, position, throwsBats = '우투우타', tier = 'B', team = 'our', avatarUrl = null, pitcherEligible }) {
   return computeDerivedStats({
     id,
@@ -1171,9 +1297,11 @@ function loadSavedState() {
       !parsed.migratedAllUnassignedV18 &&
       (!parsed.gameTimeline || parsed.gameTimeline.length === 0) &&
       (!parsed.completedGames || parsed.completedGames.length === 0);
-    const loadedPlayers = parsed.players
-      .map((p) => (isUntouchedLegacy ? { ...p, team: 'unassigned' } : p))
-      .map(computeDerivedStats);
+    const loadedPlayers = applyAutoTiers(
+      parsed.players
+        .map((p) => (isUntouchedLegacy ? { ...p, team: 'unassigned' } : p))
+        .map(computeDerivedStats)
+    );
     const loadedPitcherCounts =
       parsed.pitcherPitchCounts && typeof parsed.pitcherPitchCounts === 'object'
         ? parsed.pitcherPitchCounts
@@ -1427,7 +1555,7 @@ export default function App() {
             teamWalks: remote.teamWalks || { away: 0, home: 0 },
             pitcherPitchCounts: remote.pitcherPitchCounts || {},
             gameHistoryStack: [],
-            players: remote.players.map(computeDerivedStats),
+            players: applyAutoTiers(remote.players.map(computeDerivedStats)),
             migratedAllUnassignedV18: true,
           }));
         }
@@ -1742,6 +1870,7 @@ export default function App() {
       }
       return changed ? computeDerivedStats({ ...p, [decisionPKey]: pr }) : p;
     });
+    const tieredFinalPlayers = applyAutoTiers(finalPlayers);
 
     setGameOverModal({
       title,
@@ -1765,7 +1894,7 @@ export default function App() {
 
     return {
       ...prev,
-      players: finalPlayers,
+      players: tieredFinalPlayers,
       decisionEvents: [
         { type: 'PITCHER_ENTER', defendingTeam: 'home', pitcherId: firstOppPitcher, pitcherName: finalPlayers.find((x) => x.id === firstOppPitcher)?.name || '투수', inning: 1 },
         { type: 'PITCHER_ENTER', defendingTeam: 'away', pitcherId: firstOurPitcher, pitcherName: finalPlayers.find((x) => x.id === firstOurPitcher)?.name || '투수', inning: 1 },
@@ -1794,7 +1923,7 @@ export default function App() {
       pitcherGameRuns: {},
       gameTimeline: [],
       gameHistoryStack: [],
-      preGamePlayerStats: capturePreGameStatsSnapshot(finalPlayers),
+      preGamePlayerStats: capturePreGameStatsSnapshot(tieredFinalPlayers),
       completedGames: [newCompletedGame, ...(prev.completedGames || [])],
     };
   };
@@ -2256,7 +2385,7 @@ export default function App() {
         playLabel = '타점 추가 (+1 타점 · 자책 +1)';
       }
 
-      const recomputedPlayers = playersCopy.map(computeDerivedStats);
+      const recomputedPlayers = applyAutoTiers(playersCopy.map(computeDerivedStats));
 
       const newLog = {
         id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2577,7 +2706,7 @@ export default function App() {
           noteText = '3루 → 홈스틸 성공! (1득점)';
         }
 
-        const recomputedPlayers = playersCopy.map(computeDerivedStats);
+        const recomputedPlayers = applyAutoTiers(playersCopy.map(computeDerivedStats));
         const newLog = {
           id: `log_sb_${Date.now()}`,
           inning: prev.inning,
@@ -2662,7 +2791,7 @@ export default function App() {
         if (activePitcher && pIdxMap[activePitcher.id] !== undefined) {
           playersCopy[pIdxMap[activePitcher.id]][pKey].pitchingOuts += 1;
         }
-        const recomputedPlayers = playersCopy.map(computeDerivedStats);
+        const recomputedPlayers = applyAutoTiers(playersCopy.map(computeDerivedStats));
 
         const newLog = {
           id: `log_out_${Date.now()}`,
@@ -3143,7 +3272,7 @@ export default function App() {
         inningScores: payload.inningScores || { away: {}, home: {} },
         teamHits: payload.teamHits || { away: 0, home: 0 },
         teamErrors: payload.teamErrors || { away: 0, home: 0 },
-        players: payload.players.map(computeDerivedStats),
+        players: applyAutoTiers(payload.players.map(computeDerivedStats)),
       };
       setState(restored);
       try {
@@ -6209,6 +6338,9 @@ export default function App() {
                         </span>
                         <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 text-[10px] font-bold">
                           티어 {statPlayer.tier}
+                          {statPlayer.autoTierActive && statPlayer.autoTierScore !== null
+                            ? ` · 자동 ${statPlayer.autoTierScore}점`
+                            : ' · 수동'}
                         </span>
                       </div>
                     </div>
