@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.5';
+const APP_VERSION = 'Beta 1.9.6';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -6527,13 +6527,30 @@ export default function App() {
           )}
         </main>
 
-        {/* Floating Pill Bottom Navigation Bar (5 Tabs, Sky-Blue Light / Mint Dark Capsule Style) */}
+        {/* Floating Glassmorphism Capsule Bottom Navigation Bar (5 Tabs, Light & Dark) */}
         <nav
-          className={`fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-24px)] max-w-[402px] z-30 rounded-full p-1.5 flex items-center justify-between gap-1 backdrop-blur-xl transition-all ${
+          className="statlog-glass-nav fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-24px)] max-w-[402px] z-30 rounded-full p-1.5 flex items-center justify-between gap-1.5 transition-all"
+          style={
             isLightTheme
-              ? 'bg-white/95 border border-[#dce8f6] shadow-[0_8px_26px_rgba(14,65,130,0.12)]'
-              : 'bg-[#2c2c2e]/90 border border-white/15 shadow-[0_10px_30px_rgba(0,0,0,0.7)]'
-          }`}
+              ? {
+                  background:
+                    'linear-gradient(135deg, rgba(255, 255, 255, 0.62) 0%, rgba(235, 245, 255, 0.46) 100%)',
+                  backdropFilter: 'blur(24px) saturate(190%)',
+                  WebkitBackdropFilter: 'blur(24px) saturate(190%)',
+                  border: '1px solid rgba(255, 255, 255, 0.82)',
+                  boxShadow:
+                    'inset 0 1.5px 1px rgba(255, 255, 255, 0.95), inset 0 -1px 1px rgba(14, 116, 232, 0.08), 0 12px 32px rgba(14, 65, 130, 0.16)',
+                }
+              : {
+                  background:
+                    'linear-gradient(135deg, rgba(38, 44, 52, 0.56) 0%, rgba(18, 22, 28, 0.44) 100%)',
+                  backdropFilter: 'blur(24px) saturate(190%)',
+                  WebkitBackdropFilter: 'blur(24px) saturate(190%)',
+                  border: '1px solid rgba(255, 255, 255, 0.22)',
+                  boxShadow:
+                    'inset 0 1px 1px rgba(255, 255, 255, 0.32), inset 0 -1px 1px rgba(255, 255, 255, 0.06), 0 12px 34px rgba(0, 0, 0, 0.65)',
+                }
+          }
         >
           {[
             { id: 'record', label: '경기', fullLabel: '경기 기록', icon: Activity },
@@ -6554,19 +6571,22 @@ export default function App() {
                 type="button"
                 title={tab.fullLabel}
                 onClick={() => setActiveTab(tab.id)}
-                className={`relative flex items-center justify-center gap-1.5 rounded-full transition-all duration-200 ${
+                className={`relative flex items-center justify-center gap-1.5 rounded-full transition-all duration-200 active:scale-95 ${
                   active
-                    ? 'flex-1 h-11 px-3.5 font-black text-xs text-white shadow-md'
+                    ? 'flex-1 h-11 px-3.5 font-black text-xs text-white'
                     : isLightTheme
-                    ? 'w-11 h-11 bg-transparent hover:bg-[#eef5ff] text-[#1e293b]'
-                    : 'w-11 h-11 bg-white/10 hover:bg-white/20 text-white'
+                    ? 'w-11 h-11 bg-white/35 hover:bg-white/65 border border-white/50 text-[#1e293b]'
+                    : 'w-11 h-11 bg-white/[0.08] hover:bg-white/[0.18] border border-white/[0.12] text-white/90'
                 }`}
                 style={
                   active
                     ? {
                         background: isLightTheme
-                          ? 'linear-gradient(135deg, #218eff 0%, #0e74e8 100%)'
-                          : '#18e299',
+                          ? 'linear-gradient(135deg, rgba(33, 142, 255, 0.92) 0%, rgba(14, 116, 232, 0.88) 100%)'
+                          : 'linear-gradient(135deg, rgba(24, 226, 153, 0.92) 0%, rgba(16, 185, 129, 0.85) 100%)',
+                        boxShadow: isLightTheme
+                          ? 'inset 0 1px 1px rgba(255, 255, 255, 0.45), 0 4px 14px rgba(33, 142, 255, 0.35)'
+                          : 'inset 0 1px 1px rgba(255, 255, 255, 0.42), 0 4px 16px rgba(24, 226, 153, 0.36)',
                         color: '#ffffff',
                       }
                     : undefined
