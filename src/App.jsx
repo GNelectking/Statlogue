@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.6';
+const APP_VERSION = 'Beta 1.9.8';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -1364,6 +1364,8 @@ export default function App() {
   const [restoreJsonText, setRestoreJsonText] = useState('');
   const [showResetGameModal, setShowResetGameModal] = useState(false);
   const [showColdGameModal, setShowColdGameModal] = useState(false);
+  const [showSeasonStatsResetModal, setShowSeasonStatsResetModal] = useState(false);
+  const [expandedCompletedGameId, setExpandedCompletedGameId] = useState(null);
   const [showPitcherModal, setShowPitcherModal] = useState(false);
   const [showLineupModal, setShowLineupModal] = useState(false);
   const [lineupModalTeam, setLineupModalTeam] = useState('our');
@@ -1880,15 +1882,86 @@ export default function App() {
       decision,
     });
 
+    const pNameById = (pid) =>
+      finalPlayers.find((x) => x.id === pid)?.name ||
+      prev.players.find((x) => x.id === pid)?.name ||
+      null;
+
+    const rbiMapAway = {};
+    const rbiMapHome = {};
+    const awayPartSet = new Set();
+    const homePartSet = new Set();
+
+    (prev.ourLineup || []).forEach((s) => {
+      const nm = pNameById(s.playerId);
+      if (nm) awayPartSet.add(nm);
+    });
+    (prev.opponentLineup || []).forEach((s) => {
+      const nm = pNameById(s.playerId);
+      if (nm) homePartSet.add(nm);
+    });
+    [prev.ourCurrentPitcherId, prev.ourDedicatedPitcherId].forEach((pid) => {
+      const nm = pNameById(pid);
+      if (nm) awayPartSet.add(nm);
+    });
+    [prev.oppCurrentPitcherId, prev.oppDedicatedPitcherId].forEach((pid) => {
+      const nm = pNameById(pid);
+      if (nm) homePartSet.add(nm);
+    });
+
+    (prev.gameTimeline || []).forEach((log) => {
+      const bName = pNameById(log.batterId);
+      const pName = pNameById(log.pitcherId);
+      if (log.isBottom) {
+        if (bName) homePartSet.add(bName);
+        if (pName) awayPartSet.add(pName);
+        if (log.rbi > 0 && bName) {
+          rbiMapHome[bName] = (rbiMapHome[bName] || 0) + log.rbi;
+        }
+      } else {
+        if (bName) awayPartSet.add(bName);
+        if (pName) homePartSet.add(pName);
+        if (log.rbi > 0 && bName) {
+          rbiMapAway[bName] = (rbiMapAway[bName] || 0) + log.rbi;
+        }
+      }
+    });
+
+    const sortRbiMap = (m) =>
+      Object.entries(m)
+        .map(([name, rbi]) => ({ name, rbi }))
+        .sort((a, b) => b.rbi - a.rbi);
+
+    const todayStr = new Date().toISOString().slice(0, 10);
     const newCompletedGame = {
       id: `game_${Date.now()}`,
       gameNumber: (prev.completedGames?.length || 0) + 1,
+      date: todayStr,
       zoneMode: gameZoneMode,
+      regulationInnings: regInnings,
       awayScore: finalAway,
       homeScore: finalHome,
+      inningScores: JSON.parse(JSON.stringify(prev.inningScores || { away: {}, home: {} })),
+      teamHits: { ...(prev.teamHits || { away: 0, home: 0 }) },
+      teamErrors: { ...(prev.teamErrors || { away: 0, home: 0 }) },
+      teamWalks: { ...(prev.teamWalks || { away: 0, home: 0 }) },
       title,
       inningText: `${prev.inning}회${prev.isBottom ? '말' : '초'}`,
       decision,
+      decisionNames: {
+        win: pNameById(decision.winning_pitcher_id),
+        loss: pNameById(decision.losing_pitcher_id),
+        save: pNameById(decision.save_pitcher_id),
+        holds: (decision.hold_pitcher_ids || []).map(pNameById).filter(Boolean),
+      },
+      rbiLeaders: {
+        away: sortRbiMap(rbiMapAway),
+        home: sortRbiMap(rbiMapHome),
+      },
+      participants: {
+        away: Array.from(awayPartSet),
+        home: Array.from(homePartSet),
+      },
       gameLogs: JSON.parse(JSON.stringify(prev.gameTimeline || [])),
     };
 
@@ -2204,11 +2277,11 @@ export default function App() {
         batterObj[bKey].pa += 1;
         if (playType === '볼넷') {
           batterObj[bKey].walks += 1;
-          if (prev.isBottom) nextTeamWalks.home += 1;
-          else nextTeamWalks.away += 1;
         } else {
           batterObj[bKey].hbp += 1;
         }
+        if (prev.isBottom) nextTeamWalks.home += 1;
+        else nextTeamWalks.away += 1;
         nextInningWalks += 1;
 
         if (pitcherObj) {
@@ -2541,7 +2614,7 @@ export default function App() {
       }
 
       if (playType === '+1 타점') {
-        showToast('1타점(자책 +1) 기록됨 · 스마트 복기에 새 힌트 경고가 추가되었습니다', 'amber');
+        showToast('1타점(자책 +1) 기록됨 · 경기 기록에 새 힌트 경고가 추가되었습니다', 'amber');
       } else {
         notifyOfflineSave(customToast);
       }
@@ -3089,6 +3162,87 @@ export default function App() {
     });
     setShowColdGameModal(false);
     showToast('노게임 처리되었습니다 (이번 경기 기록이 취소되었습니다)', 'amber');
+  };
+
+  // Season Stats Only Reset (keeps all added players, photos, names, jersey numbers, positions, throwsBats, tiers; resets all stats & completed games to 0 and team to unassigned)
+  const handleResetSeasonStatsOnly = () => {
+    if (authRequired && !isAdminUnlocked) {
+      showToast('읽기 전용 상태입니다. 상단 [잠김] 버튼으로 관리자 인증 후 초기화하세요.', 'amber');
+      return;
+    }
+    setState((prev) => {
+      const zeroedPlayers = prev.players.map((p) =>
+        computeDerivedStats({
+          ...p,
+          team: 'unassigned',
+          autoTierActive: false,
+          autoTierScore: null,
+          autoTierBreakdown: null,
+          batterRaw: createEmptyBatterRaw(),
+          pitcherRaw: createEmptyPitcherRaw(),
+          szBatterRaw: createEmptyBatterRaw(),
+          szPitcherRaw: createEmptyPitcherRaw(),
+        })
+      );
+      const firstOppPitcher = zeroedPlayers[1]?.id || zeroedPlayers[0]?.id || '';
+      const firstOurPitcher = zeroedPlayers[0]?.id || '';
+      return {
+        ...prev,
+        players: zeroedPlayers,
+        preGamePlayerStats: capturePreGameStatsSnapshot(zeroedPlayers),
+        completedGames: [],
+        inning: 1,
+        isBottom: false,
+        outs: 0,
+        balls: 0,
+        strikes: 0,
+        bases: { first: null, second: null, third: null },
+        awayScore: 0,
+        homeScore: 0,
+        inningScores: { away: {}, home: {} },
+        teamHits: { away: 0, home: 0 },
+        teamErrors: { away: 0, home: 0 },
+        teamWalks: { away: 0, home: 0 },
+        activePitcherId: firstOppPitcher,
+        ourCurrentPitcherId: firstOurPitcher,
+        oppCurrentPitcherId: firstOppPitcher,
+        ourBatterIndex: 0,
+        oppBatterIndex: 0,
+        pitchCount: 0,
+        pitcherPitchCounts: {},
+        inningWalks: 0,
+        virtualOuts: 0,
+        pitcherGameRuns: {},
+        gameTimeline: [],
+        softWarnings: [],
+        gameHistoryStack: [],
+        re24Events: [
+          {
+            type: 'INNING_START',
+            pitcherId: firstOppPitcher,
+            pitcherName: zeroedPlayers.find((x) => x.id === firstOppPitcher)?.name || '투수',
+          },
+        ],
+        decisionEvents: [
+          {
+            type: 'PITCHER_ENTER',
+            defendingTeam: 'home',
+            pitcherId: firstOppPitcher,
+            pitcherName: zeroedPlayers.find((x) => x.id === firstOppPitcher)?.name || '투수',
+            inning: 1,
+          },
+          {
+            type: 'PITCHER_ENTER',
+            defendingTeam: 'away',
+            pitcherId: firstOurPitcher,
+            pitcherName: zeroedPlayers.find((x) => x.id === firstOurPitcher)?.name || '투수',
+            inning: 1,
+          },
+        ],
+      };
+    });
+    setShowSeasonStatsResetModal(false);
+    showToast('선수 명단·사진은 유지하고 모든 시즌 기록을 초기화했습니다', 'amber');
   };
 
   // Start a new game with selected inning format (5 innings w/ max 7 extra OR 7 innings w/ no extra)
@@ -5492,7 +5646,7 @@ export default function App() {
             </>
           )}
 
-          {/* ================= TAB 2: 스마트 복기 ================= */}
+          {/* ================= TAB 2: 경기 기록 ================= */}
           {activeTab === 'review' && (
             <>
               {/* Today's MVP Banner */}
@@ -5707,6 +5861,327 @@ export default function App() {
                             <Edit2 className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-1" />
                           )}
                         </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Completed Games History (지난 경기 결과 — 스코어 요약 후 클릭 시 상세 펼침) */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Trophy className="w-4 h-4 text-emerald-400" />
+                    <h2 className="text-sm font-extrabold text-slate-100">지난 경기 결과</h2>
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    총 {(state.completedGames || []).length}경기 · 터치하여 상세 보기
+                  </span>
+                </div>
+
+                {(state.completedGames || []).length === 0 ? (
+                  <div className="text-xs text-slate-500 text-center py-4">
+                    아직 완료된 경기가 없습니다. 경기가 종료되면 이곳에 기록됩니다.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {(state.completedGames || []).map((game) => {
+                      const isExpanded = expandedCompletedGameId === game.id;
+                      const isSz = game.zoneMode === 'strikezone';
+
+                      // Fallback derivation for older completed games
+                      const winName =
+                        game.decisionNames?.win ||
+                        playerMap[game.decision?.winning_pitcher_id]?.name ||
+                        null;
+                      const lossName =
+                        game.decisionNames?.loss ||
+                        playerMap[game.decision?.losing_pitcher_id]?.name ||
+                        null;
+
+                      const rbiAway = game.rbiLeaders?.away || (() => {
+                        const m = {};
+                        (game.gameLogs || []).forEach((l) => {
+                          if (!l.isBottom && l.rbi > 0) {
+                            const nm = playerMap[l.batterId]?.name;
+                            if (nm) m[nm] = (m[nm] || 0) + l.rbi;
+                          }
+                        });
+                        return Object.entries(m)
+                          .map(([name, rbi]) => ({ name, rbi }))
+                          .sort((a, b) => b.rbi - a.rbi);
+                      })();
+                      const rbiHome = game.rbiLeaders?.home || (() => {
+                        const m = {};
+                        (game.gameLogs || []).forEach((l) => {
+                          if (l.isBottom && l.rbi > 0) {
+                            const nm = playerMap[l.batterId]?.name;
+                            if (nm) m[nm] = (m[nm] || 0) + l.rbi;
+                          }
+                        });
+                        return Object.entries(m)
+                          .map(([name, rbi]) => ({ name, rbi }))
+                          .sort((a, b) => b.rbi - a.rbi);
+                      })();
+
+                      const partAway = game.participants?.away || (() => {
+                        const s = new Set();
+                        (game.gameLogs || []).forEach((l) => {
+                          const nm = l.isBottom ? playerMap[l.pitcherId]?.name : playerMap[l.batterId]?.name;
+                          if (nm) s.add(nm);
+                        });
+                        return Array.from(s);
+                      })();
+                      const partHome = game.participants?.home || (() => {
+                        const s = new Set();
+                        (game.gameLogs || []).forEach((l) => {
+                          const nm = l.isBottom ? playerMap[l.batterId]?.name : playerMap[l.pitcherId]?.name;
+                          if (nm) s.add(nm);
+                        });
+                        return Array.from(s);
+                      })();
+
+                      const inningCount = Math.max(
+                        game.regulationInnings === 7 ? 7 : 5,
+                        ...Object.keys(game.inningScores?.away || {}).map(Number),
+                        ...Object.keys(game.inningScores?.home || {}).map(Number),
+                        1
+                      );
+                      const inningCols = Array.from({ length: inningCount }, (_, i) => i + 1);
+
+                      const calcBoxTotals = () => {
+                        const hits = { away: 0, home: 0 };
+                        const errors = { away: 0, home: 0 };
+                        const walks = { away: 0, home: 0 };
+                        (game.gameLogs || []).forEach((l) => {
+                          const side = l.isBottom ? 'home' : 'away';
+                          if (['1루타', '2루타', '3루타', '홈런'].includes(l.result)) hits[side] += 1;
+                          if (l.result === '실책 출루') errors[l.isBottom ? 'away' : 'home'] += 1;
+                          if (l.result === '볼넷' || l.result === '사구') walks[side] += 1;
+                        });
+                        return {
+                          hits: game.teamHits || hits,
+                          errors: game.teamErrors || errors,
+                          walks: game.teamWalks || walks,
+                        };
+                      };
+                      const boxTotals = calcBoxTotals();
+
+                      return (
+                        <div
+                          key={game.id}
+                          className="bg-slate-950/90 border border-slate-800 rounded-xl overflow-hidden"
+                        >
+                          {/* Collapsed Header: Score Only */}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedCompletedGameId(isExpanded ? null : game.id)
+                            }
+                            className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-900/60 transition"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[11px] font-black text-slate-300 shrink-0">
+                                #{game.gameNumber}
+                              </span>
+                              {game.date && (
+                                <span className="text-[10px] text-slate-500 shrink-0">
+                                  {game.date}
+                                </span>
+                              )}
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                                  isSz
+                                    ? 'bg-amber-500/15 text-amber-300'
+                                    : 'bg-emerald-500/15 text-emerald-300'
+                                }`}
+                              >
+                                {isSz ? 'S존' : '포수'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-black tabular-nums text-slate-100">
+                                우리팀 <span className="text-emerald-400">{game.awayScore}</span> :{' '}
+                                <span className="text-sky-400">{game.homeScore}</span> 상대팀
+                              </span>
+                              <span className="text-[10px] text-slate-500">
+                                {isExpanded ? '▲' : '▼'}
+                              </span>
+                            </div>
+                          </button>
+
+                          {/* Expanded Detail: Scoreboard -> Win/Loss -> RBIs -> Participants */}
+                          {isExpanded && (
+                            <div className="px-3 pb-3 pt-1 border-t border-slate-800/80 space-y-2.5">
+                              {/* 1. Top Scoreboard */}
+                              <div className="overflow-x-auto">
+                                <table className="w-full text-center text-[10px] tabular-nums border-collapse">
+                                  <thead>
+                                    <tr className="text-slate-400 border-b border-slate-800">
+                                      <th className="py-1 text-left font-bold pl-1">팀</th>
+                                      {inningCols.map((n) => (
+                                        <th key={n} className="py-1 px-1 font-semibold">
+                                          {n}
+                                        </th>
+                                      ))}
+                                      <th className="py-1 px-1.5 font-black text-slate-200 border-l border-slate-800">R</th>
+                                      <th className="py-1 px-1.5 font-black text-slate-300">H</th>
+                                      <th className="py-1 px-1.5 font-black text-slate-300">E</th>
+                                      <th className="py-1 px-1.5 font-black text-slate-300">B</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    <tr className="border-b border-slate-800/60">
+                                      <td className="py-1 text-left font-bold text-emerald-400 pl-1 whitespace-nowrap">
+                                        우리팀
+                                      </td>
+                                      {inningCols.map((n) => (
+                                        <td key={n} className="py-1 px-1 text-slate-300">
+                                          {game.inningScores?.away?.[n] ?? '-'}
+                                        </td>
+                                      ))}
+                                      <td className="py-1 px-1.5 font-black text-emerald-300 border-l border-slate-800">
+                                        {game.awayScore}
+                                      </td>
+                                      <td className="py-1 px-1.5 font-bold text-slate-200">
+                                        {boxTotals.hits.away ?? 0}
+                                      </td>
+                                      <td className="py-1 px-1.5 font-bold text-slate-200">
+                                        {boxTotals.errors.away ?? 0}
+                                      </td>
+                                      <td className="py-1 px-1.5 font-bold text-slate-200">
+                                        {boxTotals.walks.away ?? 0}
+                                      </td>
+                                    </tr>
+                                    <tr>
+                                      <td className="py-1 text-left font-bold text-sky-400 pl-1 whitespace-nowrap">
+                                        상대팀
+                                      </td>
+                                      {inningCols.map((n) => (
+                                        <td key={n} className="py-1 px-1 text-slate-300">
+                                          {game.inningScores?.home?.[n] ?? '-'}
+                                        </td>
+                                      ))}
+                                      <td className="py-1 px-1.5 font-black text-sky-300 border-l border-slate-800">
+                                        {game.homeScore}
+                                      </td>
+                                      <td className="py-1 px-1.5 font-bold text-slate-200">
+                                        {boxTotals.hits.home ?? 0}
+                                      </td>
+                                      <td className="py-1 px-1.5 font-bold text-slate-200">
+                                        {boxTotals.errors.home ?? 0}
+                                      </td>
+                                      <td className="py-1 px-1.5 font-bold text-slate-200">
+                                        {boxTotals.walks.home ?? 0}
+                                      </td>
+                                    </tr>
+                                  </tbody>
+                                </table>
+                              </div>
+
+                              {/* 2. Win / Loss Pitchers (compact under scoreboard) */}
+                              <div className="flex items-center justify-center gap-3 text-[10px] text-slate-400 bg-slate-900/70 rounded-lg py-1 px-2">
+                                <span>
+                                  승:{' '}
+                                  <strong className="text-emerald-300">
+                                    {winName || '없음'}
+                                  </strong>
+                                </span>
+                                <span className="text-slate-700">|</span>
+                                <span>
+                                  패:{' '}
+                                  <strong className="text-rose-300">
+                                    {lossName || '없음'}
+                                  </strong>
+                                </span>
+                                {game.title && (
+                                  <>
+                                    <span className="text-slate-700">|</span>
+                                    <span className="text-slate-400">{game.title}</span>
+                                  </>
+                                )}
+                              </div>
+
+                              {/* 3. RBI Hitters per Team */}
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="bg-slate-900/60 border border-slate-800/80 rounded-lg p-2 space-y-1">
+                                  <div className="text-[10px] font-extrabold text-emerald-400">
+                                    우리팀 타점
+                                  </div>
+                                  {rbiAway.length === 0 ? (
+                                    <div className="text-[10px] text-slate-500">기록 없음</div>
+                                  ) : (
+                                    <div className="flex flex-wrap gap-1">
+                                      {rbiAway.map((r) => (
+                                        <span
+                                          key={r.name}
+                                          className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-200 text-[10px] font-bold"
+                                        >
+                                          {r.name} ({r.rbi})
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="bg-slate-900/60 border border-slate-800/80 rounded-lg p-2 space-y-1">
+                                  <div className="text-[10px] font-extrabold text-sky-400">
+                                    상대팀 타점
+                                  </div>
+                                  {rbiHome.length === 0 ? (
+                                    <div className="text-[10px] text-slate-500">기록 없음</div>
+                                  ) : (
+                                    <div className="flex flex-wrap gap-1">
+                                      {rbiHome.map((r) => (
+                                        <span
+                                          key={r.name}
+                                          className="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-200 text-[10px] font-bold"
+                                        >
+                                          {r.name} ({r.rbi})
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* 4. Participating Players per Team (one per line) */}
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="bg-slate-900/40 border border-slate-800/60 rounded-lg p-2 space-y-1">
+                                  <div className="text-[10px] font-bold text-emerald-400/90">
+                                    우리팀 참여 ({partAway.length})
+                                  </div>
+                                  {partAway.length > 0 ? (
+                                    <div className="space-y-0.5 text-[10px] text-slate-200">
+                                      {partAway.map((nm) => (
+                                        <div key={nm} className="truncate">
+                                          {nm}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <div className="text-[10px] text-slate-500">-</div>
+                                  )}
+                                </div>
+                                <div className="bg-slate-900/40 border border-slate-800/60 rounded-lg p-2 space-y-1">
+                                  <div className="text-[10px] font-bold text-sky-400/90">
+                                    상대팀 참여 ({partHome.length})
+                                  </div>
+                                  {partHome.length > 0 ? (
+                                    <div className="space-y-0.5 text-[10px] text-slate-200">
+                                      {partHome.map((nm) => (
+                                        <div key={nm} className="truncate">
+                                          {nm}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <div className="text-[10px] text-slate-500">-</div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -6069,7 +6544,7 @@ export default function App() {
           {/* ================= TAB 4: 전체 선수 목록 ================= */}
           {activeTab === 'roster' && (
             <>
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <h2 className="text-base font-black text-slate-50 truncate">전체 선수 목록</h2>
                   <span className="px-2 py-0.5 rounded-full bg-slate-800 text-emerald-300 text-xs font-bold shrink-0">
@@ -6077,6 +6552,14 @@ export default function App() {
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowSeasonStatsResetModal(true)}
+                    className="px-2 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-extrabold text-[11px] flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    기록 초기화
+                  </button>
                   <button
                     type="button"
                     onClick={async () => {
@@ -6088,16 +6571,16 @@ export default function App() {
                       }
                       await saveToCloudNow(state, true);
                     }}
-                    className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 font-extrabold text-xs"
+                    className="px-2 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 font-extrabold text-[11px] whitespace-nowrap"
                   >
                     명단 저장
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowAddPlayerModal(true)}
-                    className="px-2.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold text-xs flex items-center gap-1 shadow"
+                    className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold text-[11px] flex items-center gap-1 shadow whitespace-nowrap"
                   >
-                    <Plus className="w-4 h-4" />
+                    <Plus className="w-3.5 h-3.5" />
                     선수 추가
                   </button>
                 </div>
@@ -6554,7 +7037,7 @@ export default function App() {
         >
           {[
             { id: 'record', label: '경기', fullLabel: '경기 기록', icon: Activity },
-            { id: 'review', label: '복기', fullLabel: '스마트 복기', icon: ClipboardList },
+            { id: 'review', label: '경기 기록', fullLabel: '경기 기록', icon: ClipboardList },
             { id: 'ai', label: 'AI팀', fullLabel: 'AI 팀 배정', icon: Sparkles },
             { id: 'roster', label: '명단', fullLabel: '전체 선수 목록', icon: Users },
             { id: 'stats', label: '스탯', fullLabel: '선수 스탯', icon: BarChart3 },
@@ -7354,6 +7837,40 @@ export default function App() {
                   className="w-full py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs"
                 >
                   취소
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Season Stats Only Reset Confirmation Modal (keeps players & photos) */}
+        {showSeasonStatsResetModal && (
+          <div className="fixed inset-0 z-50 bg-slate-950/85 flex items-center justify-center p-4">
+            <div className="w-full max-w-[360px] bg-slate-900 border border-amber-500/50 rounded-2xl p-4 space-y-3 shadow-2xl">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="w-4 h-4 text-amber-400 shrink-0" />
+                <h3 className="text-sm font-black text-amber-300">시즌 기록만 전체 초기화</h3>
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                모든 선수의 <strong className="text-amber-300">포수·S존 누적 기록, 완료 경기, 진행 중 경기</strong>를 0으로 초기화하고 소속을 전체(미배정)로 돌리시겠습니까?
+              </p>
+              <p className="text-[11px] text-emerald-300/90 bg-slate-950/80 border border-emerald-500/30 rounded-xl px-3 py-2 leading-relaxed">
+                유지 항목: 추가한 선수 전체, 프로필 사진, 이름, 등번호, 주 포지션, 투타 유형, 실력 티어
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSeasonStatsResetModal(false)}
+                  className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs"
+                >
+                  취소
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetSeasonStatsOnly}
+                  className="py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 font-extrabold text-xs"
+                >
+                  기록만 초기화
                 </button>
               </div>
             </div>
