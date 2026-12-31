@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.11';
+const APP_VERSION = 'Beta 1.9.13';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -4129,9 +4129,11 @@ export default function App() {
       const ungrouped = pool.filter((p) => !groupedIds.has(p.id));
 
       const getPrefs = (p) => preferredPositionsMap[p.id] || [];
+      const canPitch = (p) => Boolean(p.pitcherEligible) || getPrefs(p).includes('P');
 
       const assignPositionsForTeam = (members) => {
         const defenseSlots = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
+        const fielderSlots = ['C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
         const usedSlots = new Set();
         const assignedMap = {};
 
@@ -4151,9 +4153,11 @@ export default function App() {
         const unmatchedPrefMembers = [];
         withPrefs.forEach((m) => {
           const prefs = getPrefs(m);
-          const openPref = prefs.find((pos) => defenseSlots.includes(pos) && !usedSlots.has(pos));
+          const openPref =
+            prefs.find((pos) => defenseSlots.includes(pos) && !usedSlots.has(pos)) ||
+            (prefs.includes('DH') ? 'DH' : null);
           if (openPref) {
-            usedSlots.add(openPref);
+            if (openPref !== 'DH') usedSlots.add(openPref);
             assignedMap[m.id] = { pos: openPref, matched: true, hasPrefs: true };
           } else {
             unmatchedPrefMembers.push(m);
@@ -4161,14 +4165,24 @@ export default function App() {
         });
 
         // 2) Remaining players (no prefs or all prefs already taken)
+        // NEVER assign 'P' unless the player is actually pitcher-capable (canPitch)
         const noPrefs = members.filter((m) => getPrefs(m).length === 0);
-        [...noPrefs, ...unmatchedPrefMembers].forEach((m) => {
+        const remaining = [...noPrefs, ...unmatchedPrefMembers].sort((a, b) => {
+          const ap = canPitch(a) ? 0 : 1;
+          const bp = canPitch(b) ? 0 : 1;
+          return ap - bp;
+        });
+
+        remaining.forEach((m) => {
           const hasPrefs = getPrefs(m).length > 0;
+          const allowedSlots = canPitch(m) ? defenseSlots : fielderSlots;
           let chosen = null;
-          if (m.position && defenseSlots.includes(m.position) && !usedSlots.has(m.position)) {
+          if (canPitch(m) && !usedSlots.has('P')) {
+            chosen = 'P';
+          } else if (m.position && allowedSlots.includes(m.position) && !usedSlots.has(m.position)) {
             chosen = m.position;
           } else {
-            chosen = defenseSlots.find((s) => !usedSlots.has(s)) || 'DH';
+            chosen = allowedSlots.find((s) => !usedSlots.has(s)) || 'DH';
           }
           if (chosen !== 'DH') usedSlots.add(chosen);
           assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs };
@@ -4189,21 +4203,25 @@ export default function App() {
         const { prefTotal, prefMatched } = assignPositionsForTeam(nextTeam);
         const unmatchedPenalty = (prefTotal - prefMatched) * 28;
 
-        // Battery coverage bonus: reward spreading P and C candidates across both teams
-        const hasP = nextTeam.some((m) => getPrefs(m).includes('P'));
+        // Battery coverage: strongly spread pitcher-capable (투수 가능 or 희망 선발) and catcher candidates across both teams
+        const hasPitcher = nextTeam.some((m) => canPitch(m));
         const hasC = nextTeam.some((m) => getPrefs(m).includes('C'));
+        const unitHasPitcher = members.some((m) => canPitch(m));
         const unitWantsP = members.some((m) => getPrefs(m).includes('P'));
         const unitWantsC = members.some((m) => getPrefs(m).includes('C'));
-        const targetAlreadyHasP = targetTeam.some((m) => getPrefs(m).includes('P'));
+        const targetAlreadyHasPitcher = targetTeam.some((m) => canPitch(m));
+        const targetAlreadyHasPrefP = targetTeam.some((m) => getPrefs(m).includes('P'));
         const targetAlreadyHasC = targetTeam.some((m) => getPrefs(m).includes('C'));
         let batteryPenalty = 0;
-        if (unitWantsP && targetAlreadyHasP && !otherTeam.some((m) => getPrefs(m).includes('P'))) {
-          batteryPenalty += 45;
+        if (unitHasPitcher && targetAlreadyHasPitcher && !otherTeam.some((m) => canPitch(m))) {
+          batteryPenalty += 90;
+        } else if (unitWantsP && targetAlreadyHasPrefP && !otherTeam.some((m) => getPrefs(m).includes('P'))) {
+          batteryPenalty += 55;
         }
         if (unitWantsC && targetAlreadyHasC && !otherTeam.some((m) => getPrefs(m).includes('C'))) {
           batteryPenalty += 45;
         }
-        const coverageBonus = (hasP ? -4 : 0) + (hasC ? -4 : 0);
+        const coverageBonus = (hasPitcher ? -6 : 0) + (hasC ? -4 : 0);
 
         const sizeDiffPenalty = Math.max(0, nextTeam.length - otherTeam.length - 1) * 30;
         return powerDiff + unmatchedPenalty + batteryPenalty + coverageBonus + sizeDiffPenalty;
@@ -4249,13 +4267,26 @@ export default function App() {
           });
         [...batteryPref, ...pitchers, ...fielders].forEach((p) => assignUnit([p]));
       } else {
-        // Weighted random draft: shuffle friend groups first, then shuffle ungrouped by tier
+        // Weighted random draft: shuffle friend groups first, spread pitcher-capable players evenly, then shuffle remaining by tier
         activeGroupUnits
           .sort(() => Math.random() - 0.5)
           .forEach((u) => assignUnit(u.members));
 
+        const draftPitchers = ungrouped.filter((p) => canPitch(p)).sort(() => Math.random() - 0.5);
+        const draftPitcherIds = new Set(draftPitchers.map((p) => p.id));
+        draftPitchers.forEach((p) => {
+          const aPitchers = teamA.filter((m) => canPitch(m)).length;
+          const bPitchers = teamB.filter((m) => canPitch(m)).length;
+          if (aPitchers < bPitchers && teamA.length < targetMaxPerTeam) teamA.push(p);
+          else if (bPitchers < aPitchers && teamB.length < targetMaxPerTeam) teamB.push(p);
+          else if (teamA.length <= teamB.length) teamA.push(p);
+          else teamB.push(p);
+        });
+
         ['S', 'A', 'B', 'C'].forEach((tier) => {
-          const group = ungrouped.filter((p) => p.tier === tier).sort(() => Math.random() - 0.5);
+          const group = ungrouped
+            .filter((p) => !draftPitcherIds.has(p.id) && p.tier === tier)
+            .sort(() => Math.random() - 0.5);
           group.forEach((p) => {
             if (teamA.length <= teamB.length) teamA.push(p);
             else teamB.push(p);
@@ -4267,9 +4298,9 @@ export default function App() {
         const { assignedMap, prefTotal, prefMatched } = assignPositionsForTeam(members);
         const avgOps =
           members.length > 0 ? members.reduce((s, m) => s + m.batterStats.ops, 0) / members.length : 0;
-        const assignedStarter = members.find((m) => assignedMap[m.id]?.pos === 'P');
-        const pitchers = members.filter((m) => m.pitcherEligible || getPrefs(m).includes('P'));
-        const starter = assignedStarter || pitchers[0] || members[0] || null;
+        const assignedStarter = members.find((m) => assignedMap[m.id]?.pos === 'P' && canPitch(m));
+        const pitchers = members.filter((m) => canPitch(m));
+        const starter = assignedStarter || pitchers[0] || null;
         const validEras = pitchers
           .filter((m) => m.pitcherRaw.pitchingOuts > 0 && Number.isFinite(m.pitcherStats.era))
           .map((m) => m.pitcherStats.era);
@@ -6609,7 +6640,38 @@ export default function App() {
                                   </div>
                                 </div>
                                 <div className="grid grid-cols-3 gap-1.5">
-                                  {PREFERRED_DEFENSE_POSITIONS.map((posObj) => {
+                                  <div className="grid grid-cols-2 gap-1">
+                                    {[
+                                      { code: 'P', label: '선발', title: '선발 투수 (P)' },
+                                      { code: 'DH', label: '지타', title: '지명타자 (DH)' },
+                                    ].map((halfObj) => {
+                                      const active = prefs.includes(halfObj.code);
+                                      return (
+                                        <button
+                                          key={halfObj.code}
+                                          type="button"
+                                          title={halfObj.title}
+                                          onClick={() =>
+                                            setPreferredPositionsMap((prev) => {
+                                              const cur = prev[p.id] || [];
+                                              const nextList = cur.includes(halfObj.code)
+                                                ? cur.filter((c) => c !== halfObj.code)
+                                                : [...cur, halfObj.code];
+                                              return { ...prev, [p.id]: nextList };
+                                            })
+                                          }
+                                          className={`py-1.5 px-1 rounded-lg text-[10px] font-extrabold border transition whitespace-nowrap ${
+                                            active
+                                              ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
+                                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                                          }`}
+                                        >
+                                          {halfObj.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                  {PREFERRED_DEFENSE_POSITIONS.filter((posObj) => posObj.code !== 'P').map((posObj) => {
                                     const active = prefs.includes(posObj.code);
                                     return (
                                       <button
@@ -6851,8 +6913,12 @@ export default function App() {
                           </span>
                         </div>
                         <div className="bg-slate-950 rounded-lg p-2 text-[10px] space-y-0.5 border border-slate-800">
-                          <div className="text-amber-300 font-bold truncate">
-                            선발: {data.starter?.name || '-'}
+                          <div
+                            className={`font-bold truncate ${
+                              data.starter ? 'text-amber-300' : 'text-rose-400'
+                            }`}
+                          >
+                            선발: {data.starter ? data.starter.name : '투수 없음'}
                           </div>
                           <div className="text-slate-400">
                             평균 OPS <strong className="text-slate-200">{formatOps(data.avgOps)}</strong>
