@@ -43,11 +43,22 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.8';
+const APP_VERSION = 'Beta 1.9.11';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
 const VALID_POSITIONS = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH'];
+const PREFERRED_DEFENSE_POSITIONS = [
+  { code: 'P', label: '선발(P)' },
+  { code: 'C', label: '포수(C)' },
+  { code: '1B', label: '1루(1B)' },
+  { code: '2B', label: '2루(2B)' },
+  { code: '3B', label: '3루(3B)' },
+  { code: 'SS', label: '유격(SS)' },
+  { code: 'LF', label: '좌익(LF)' },
+  { code: 'CF', label: '중견(CF)' },
+  { code: 'RF', label: '우익(RF)' },
+];
 const POSITION_KO = {
   P: '투수',
   C: '포수',
@@ -1419,6 +1430,10 @@ export default function App() {
   const [draftGroupMemberIds, setDraftGroupMemberIds] = useState([]);
   const [showAddFromAllModal, setShowAddFromAllModal] = useState(false);
   const [modalPickPlayerIds, setModalPickPlayerIds] = useState([]);
+  const [aiModalSearch, setAiModalSearch] = useState('');
+  const [aiModalTeamFilter, setAiModalTeamFilter] = useState('all');
+  const [preferredPositionsMap, setPreferredPositionsMap] = useState({}); // { [playerId]: string[] }
+  const [openPrefPosPlayerId, setOpenPrefPosPlayerId] = useState(null);
   const [aiMode, setAiMode] = useState('balanced'); // 'balanced' | 'weighted'
   const [isShuffling, setIsShuffling] = useState(false);
   const [aiResult, setAiResult] = useState(null);
@@ -1589,6 +1604,60 @@ export default function App() {
     };
   }, [state, authRequired, isAdminUnlocked]);
 
+  // Auto-recompress any legacy/heavy Base64 avatar (> maxChars) so POST /api/state never hits Vercel 4.5MB (413) cap
+  const recompressAvatarDataUrl = (dataUrl, targetSize = 140, quality = 0.72) =>
+    new Promise((resolve) => {
+      if (
+        typeof dataUrl !== 'string' ||
+        !dataUrl.startsWith('data:image/') ||
+        dataUrl.startsWith('data:image/svg')
+      ) {
+        resolve(dataUrl);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = targetSize;
+          canvas.height = targetSize;
+          const ctx = canvas.getContext('2d');
+          const side = Math.min(img.width || targetSize, img.height || targetSize);
+          const sx = ((img.width || targetSize) - side) / 2;
+          const sy = ((img.height || targetSize) - side) / 2;
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
+          const out = canvas.toDataURL('image/jpeg', quality);
+          resolve(out && out.length < dataUrl.length ? out : dataUrl);
+        } catch {
+          resolve(dataUrl);
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+
+  const slimHeavyAvatarsInPlayers = async (players = [], maxChars = 22000, size = 140, quality = 0.72) => {
+    let compressedCount = 0;
+    const nextPlayers = await Promise.all(
+      players.map(async (p) => {
+        if (
+          typeof p.avatarUrl === 'string' &&
+          p.avatarUrl.startsWith('data:image/') &&
+          !p.avatarUrl.startsWith('data:image/svg') &&
+          p.avatarUrl.length > maxChars
+        ) {
+          const smaller = await recompressAvatarDataUrl(p.avatarUrl, size, quality);
+          if (smaller !== p.avatarUrl) {
+            compressedCount += 1;
+            return { ...p, avatarUrl: smaller };
+          }
+        }
+        return p;
+      })
+    );
+    return { players: nextPlayers, compressedCount };
+  };
+
   const saveToCloudNow = async (targetState, notifySuccess = false) => {
     if (authRequired && !isAdminUnlocked) {
       if (notifySuccess) {
@@ -1596,10 +1665,48 @@ export default function App() {
       }
       return false;
     }
-    const payload = {
+
+    // Step 1: Auto-recompress any legacy heavy photos (>22KB) before sending
+    let workingPlayers = targetState.players || [];
+    let totalCompressed = 0;
+    const pass1 = await slimHeavyAvatarsInPlayers(workingPlayers, 22000, 140, 0.72);
+    workingPlayers = pass1.players;
+    totalCompressed += pass1.compressedCount;
+
+    let payload = {
       ...targetState,
+      players: workingPlayers,
       gameHistoryStack: [],
+      preGamePlayerStats:
+        (targetState.gameTimeline?.length || 0) > 0 ? targetState.preGamePlayerStats : null,
     };
+    let bodyStr = JSON.stringify({ data: payload });
+
+    // Step 2: If payload is still over 3.5MB (e.g. many photos), compress avatars more aggressively (104x104)
+    if (bodyStr.length > 3_500_000) {
+      const pass2 = await slimHeavyAvatarsInPlayers(workingPlayers, 10000, 104, 0.62);
+      workingPlayers = pass2.players;
+      totalCompressed += pass2.compressedCount;
+      payload = { ...payload, players: workingPlayers };
+      bodyStr = JSON.stringify({ data: payload });
+    }
+
+    // Persist slimmed avatars back to local state & storage so future saves are instant
+    if (totalCompressed > 0) {
+      skipNextCloudSaveRef.current = true;
+      setState((prev) => {
+        const avatarById = Object.fromEntries(workingPlayers.map((p) => [p.id, p.avatarUrl]));
+        const next = {
+          ...prev,
+          players: prev.players.map((p) =>
+            avatarById[p.id] !== undefined ? { ...p, avatarUrl: avatarById[p.id] } : p
+          ),
+        };
+        persistStateSafely(next);
+        return next;
+      });
+    }
+
     const headers = { 'Content-Type': 'application/json' };
     if (adminPwRef.current) {
       headers['x-admin-password'] = adminPwRef.current;
@@ -1608,12 +1715,19 @@ export default function App() {
       const res = await fetch('/api/state', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ data: payload }),
+        body: bodyStr,
       });
       if (res.status === 401) {
         setAuthRequired(true);
         setIsAdminUnlocked(false);
         showToast('관리자 인증이 만료되어 서버 저장이 차단되었습니다.', 'amber');
+        return false;
+      }
+      if (res.status === 413) {
+        showToast(
+          '전송 용량 초과 (413): 등록된 사진 용량이 4.5MB 한도를 넘었습니다. 불필요한 고화질 사진을 줄여주세요.',
+          'rose'
+        );
         return false;
       }
       if (!res.ok) {
@@ -1625,7 +1739,12 @@ export default function App() {
         return false;
       }
       if (notifySuccess) {
-        showToast(`선수 명단(${targetState.players.length}명)이 서버 DB에 저장되었습니다!`, 'emerald');
+        showToast(
+          totalCompressed > 0
+            ? `기존 사진 ${totalCompressed}장 자동 최적화 후 서버 DB에 저장되었습니다!`
+            : `선수 명단(${workingPlayers.length}명)이 서버 DB에 저장되었습니다!`,
+          'emerald'
+        );
       }
       return true;
     } catch {
@@ -1702,22 +1821,11 @@ export default function App() {
     };
   }, []);
 
-  // Keep AI pool and attendees synced with existing players
+  // Keep AI pool and attendees synced with existing players (start empty until user adds players)
   useEffect(() => {
     const allIds = state.players.map((p) => p.id);
-    const ourIds = state.players.filter((p) => p.team === 'our').map((p) => p.id);
-    setAiPoolPlayerIds((prev) => {
-      const validPrev = prev.filter((id) => allIds.includes(id));
-      if (validPrev.length === 0) return ourIds;
-      const newOur = ourIds.filter((id) => !prev.includes(id));
-      return [...validPrev, ...newOur];
-    });
-    setSelectedAttendees((prev) => {
-      const validPrev = prev.filter((id) => allIds.includes(id));
-      if (validPrev.length === 0 && ourIds.length > 0) return ourIds;
-      const newOur = ourIds.filter((id) => !prev.includes(id));
-      return prev.length === 0 ? ourIds : [...validPrev, ...newOur];
-    });
+    setAiPoolPlayerIds((prev) => prev.filter((id) => allIds.includes(id)));
+    setSelectedAttendees((prev) => prev.filter((id) => allIds.includes(id)));
   }, [state.players]);
 
   // Keep selectedStatPlayerId valid
@@ -4020,9 +4128,88 @@ export default function App() {
 
       const ungrouped = pool.filter((p) => !groupedIds.has(p.id));
 
+      const getPrefs = (p) => preferredPositionsMap[p.id] || [];
+
+      const assignPositionsForTeam = (members) => {
+        const defenseSlots = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
+        const usedSlots = new Set();
+        const assignedMap = {};
+
+        // 1) Players with preferred positions: most-constrained (fewest choices) first, battery P/C prioritized
+        const withPrefs = members
+          .filter((m) => getPrefs(m).length > 0)
+          .sort((a, b) => {
+            const pa = getPrefs(a);
+            const pb = getPrefs(b);
+            if (pa.length !== pb.length) return pa.length - pb.length;
+            const aBattery = pa.includes('P') || pa.includes('C') ? 0 : 1;
+            const bBattery = pb.includes('P') || pb.includes('C') ? 0 : 1;
+            if (aBattery !== bBattery) return aBattery - bBattery;
+            return getPower(b) - getPower(a);
+          });
+
+        const unmatchedPrefMembers = [];
+        withPrefs.forEach((m) => {
+          const prefs = getPrefs(m);
+          const openPref = prefs.find((pos) => defenseSlots.includes(pos) && !usedSlots.has(pos));
+          if (openPref) {
+            usedSlots.add(openPref);
+            assignedMap[m.id] = { pos: openPref, matched: true, hasPrefs: true };
+          } else {
+            unmatchedPrefMembers.push(m);
+          }
+        });
+
+        // 2) Remaining players (no prefs or all prefs already taken)
+        const noPrefs = members.filter((m) => getPrefs(m).length === 0);
+        [...noPrefs, ...unmatchedPrefMembers].forEach((m) => {
+          const hasPrefs = getPrefs(m).length > 0;
+          let chosen = null;
+          if (m.position && defenseSlots.includes(m.position) && !usedSlots.has(m.position)) {
+            chosen = m.position;
+          } else {
+            chosen = defenseSlots.find((s) => !usedSlots.has(s)) || 'DH';
+          }
+          if (chosen !== 'DH') usedSlots.add(chosen);
+          assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs };
+        });
+
+        const prefTotal = withPrefs.length;
+        const prefMatched = withPrefs.filter((m) => assignedMap[m.id]?.matched).length;
+        return { assignedMap, prefTotal, prefMatched };
+      };
+
+      const scoreTeamWithUnit = (targetTeam, otherTeam, members) => {
+        const nextTeam = [...targetTeam, ...members];
+        const sumNext = nextTeam.reduce((acc, x) => acc + getPower(x), 0);
+        const sumOther = otherTeam.reduce((acc, x) => acc + getPower(x), 0);
+        const powerDiff = Math.abs(sumNext - sumOther);
+
+        // Position preference matching bonus/penalty
+        const { prefTotal, prefMatched } = assignPositionsForTeam(nextTeam);
+        const unmatchedPenalty = (prefTotal - prefMatched) * 28;
+
+        // Battery coverage bonus: reward spreading P and C candidates across both teams
+        const hasP = nextTeam.some((m) => getPrefs(m).includes('P'));
+        const hasC = nextTeam.some((m) => getPrefs(m).includes('C'));
+        const unitWantsP = members.some((m) => getPrefs(m).includes('P'));
+        const unitWantsC = members.some((m) => getPrefs(m).includes('C'));
+        const targetAlreadyHasP = targetTeam.some((m) => getPrefs(m).includes('P'));
+        const targetAlreadyHasC = targetTeam.some((m) => getPrefs(m).includes('C'));
+        let batteryPenalty = 0;
+        if (unitWantsP && targetAlreadyHasP && !otherTeam.some((m) => getPrefs(m).includes('P'))) {
+          batteryPenalty += 45;
+        }
+        if (unitWantsC && targetAlreadyHasC && !otherTeam.some((m) => getPrefs(m).includes('C'))) {
+          batteryPenalty += 45;
+        }
+        const coverageBonus = (hasP ? -4 : 0) + (hasC ? -4 : 0);
+
+        const sizeDiffPenalty = Math.max(0, nextTeam.length - otherTeam.length - 1) * 30;
+        return powerDiff + unmatchedPenalty + batteryPenalty + coverageBonus + sizeDiffPenalty;
+      };
+
       const assignUnit = (members) => {
-        const sumA = teamA.reduce((acc, x) => acc + getPower(x), 0);
-        const sumB = teamB.reduce((acc, x) => acc + getPower(x), 0);
         const aFits = teamA.length + members.length <= targetMaxPerTeam;
         const bFits = teamB.length + members.length <= targetMaxPerTeam;
 
@@ -4030,14 +4217,11 @@ export default function App() {
           teamA.push(...members);
         } else if (bFits && !aFits) {
           teamB.push(...members);
-        } else if (teamA.length < teamB.length && sumA <= sumB + 25) {
-          teamA.push(...members);
-        } else if (teamB.length < teamA.length && sumB <= sumA + 25) {
-          teamB.push(...members);
-        } else if (sumA <= sumB) {
-          teamA.push(...members);
         } else {
-          teamB.push(...members);
+          const scoreA = scoreTeamWithUnit(teamA, teamB, members);
+          const scoreB = scoreTeamWithUnit(teamB, teamA, members);
+          if (scoreA <= scoreB) teamA.push(...members);
+          else teamB.push(...members);
         }
       };
 
@@ -4047,9 +4231,23 @@ export default function App() {
           .sort((a, b) => b.power - a.power)
           .forEach((u) => assignUnit(u.members));
 
-        const pitchers = ungrouped.filter((p) => p.pitcherEligible).sort((a, b) => getPower(b) - getPower(a));
-        const fielders = ungrouped.filter((p) => !p.pitcherEligible).sort((a, b) => getPower(b) - getPower(a));
-        [...pitchers, ...fielders].forEach((p) => assignUnit([p]));
+        // Prioritize starter/catcher preference candidates, then bullpen/pitcher-eligible, then fielders
+        const batteryPref = ungrouped
+          .filter((p) => getPrefs(p).includes('P') || getPrefs(p).includes('C'))
+          .sort((a, b) => getPower(b) - getPower(a));
+        const batteryIds = new Set(batteryPref.map((p) => p.id));
+        const pitchers = ungrouped
+          .filter((p) => !batteryIds.has(p.id) && p.pitcherEligible)
+          .sort((a, b) => getPower(b) - getPower(a));
+        const fielders = ungrouped
+          .filter((p) => !batteryIds.has(p.id) && !p.pitcherEligible)
+          .sort((a, b) => {
+            const pa = getPrefs(a).length;
+            const pb = getPrefs(b).length;
+            if ((pa > 0) !== (pb > 0)) return pa > 0 ? -1 : 1;
+            return getPower(b) - getPower(a);
+          });
+        [...batteryPref, ...pitchers, ...fielders].forEach((p) => assignUnit([p]));
       } else {
         // Weighted random draft: shuffle friend groups first, then shuffle ungrouped by tier
         activeGroupUnits
@@ -4066,16 +4264,18 @@ export default function App() {
       }
 
       const calcTeamSummary = (members) => {
+        const { assignedMap, prefTotal, prefMatched } = assignPositionsForTeam(members);
         const avgOps =
           members.length > 0 ? members.reduce((s, m) => s + m.batterStats.ops, 0) / members.length : 0;
-        const pitchers = members.filter((m) => m.pitcherEligible);
-        const starter = pitchers[0] || members[0] || null;
+        const assignedStarter = members.find((m) => assignedMap[m.id]?.pos === 'P');
+        const pitchers = members.filter((m) => m.pitcherEligible || getPrefs(m).includes('P'));
+        const starter = assignedStarter || pitchers[0] || members[0] || null;
         const validEras = pitchers
           .filter((m) => m.pitcherRaw.pitchingOuts > 0 && Number.isFinite(m.pitcherStats.era))
           .map((m) => m.pitcherStats.era);
         const avgEra = validEras.length > 0 ? validEras.reduce((a, b) => a + b, 0) / validEras.length : 0;
         const totalPower = members.reduce((s, m) => s + getPower(m), 0);
-        return { members, starter, avgOps, avgEra, totalPower };
+        return { members, starter, avgOps, avgEra, totalPower, assignedMap, prefTotal, prefMatched };
       };
 
       const sumA = calcTeamSummary(teamA);
@@ -6194,7 +6394,7 @@ export default function App() {
           {activeTab === 'ai' && (
             <>
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-extrabold text-slate-50 flex items-center gap-1.5">
                       <Sparkles className="w-4 h-4 text-emerald-400" />
@@ -6204,6 +6404,25 @@ export default function App() {
                       출석 선수와 투수 가능 여부를 체크하세요 ({selectedAttendees.length}명 선택)
                     </p>
                   </div>
+                  {aiPoolPlayerIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiPoolPlayerIds([]);
+                        setSelectedAttendees([]);
+                        setPreferredPositionsMap({});
+                        setOpenPrefPosPlayerId(null);
+                        setFriendGroups([]);
+                        setDraftGroupMemberIds([]);
+                        setIsCreatingGroup(false);
+                        setAiResult(null);
+                        showToast('AI 팀 밸런싱 선수 목록을 비웠습니다', 'emerald');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-rose-500/15 border border-slate-700 hover:border-rose-500/40 text-slate-400 hover:text-rose-300 text-[11px] font-bold shrink-0 transition"
+                    >
+                      전체 비우기
+                    </button>
+                  )}
                 </div>
 
                 {/* Mode Toggle */}
@@ -6233,73 +6452,196 @@ export default function App() {
                 </div>
 
                 {/* Attendee & Pitcher List */}
-                <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
-                  {state.players
-                    .filter((p) => aiPoolPlayerIds.includes(p.id))
-                    .map((p) => {
-                      const checked = selectedAttendees.includes(p.id);
-                      return (
-                        <div
-                          key={p.id}
-                          className={`flex items-center justify-between px-2.5 py-2 rounded-xl border transition ${
-                            checked
-                              ? 'bg-slate-950 border-slate-700'
-                              : 'bg-slate-950/40 border-slate-800/60 opacity-60'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSelectedAttendees((prev) =>
-                                prev.includes(p.id)
-                                  ? prev.filter((id) => id !== p.id)
-                                  : [...prev, p.id]
-                              )
-                            }
-                            className="flex items-center gap-2.5 text-left flex-1 min-w-0"
-                          >
-                            <div
-                              className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
-                                checked
-                                  ? 'bg-emerald-500 border-emerald-400 text-slate-950'
-                                  : 'border-slate-600'
-                              }`}
-                            >
-                              {checked && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-                            </div>
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-slate-100 truncate">
-                                {p.name}{' '}
-                                <span className="text-slate-400 font-normal">#{p.jerseyNumber}</span>
-                              </div>
-                              <div className="text-[10px] text-slate-400">
-                                {p.position} · 티어 {p.tier} · OPS {formatOps(p.batterStats.ops)}
-                              </div>
-                            </div>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setState((prev) => ({
-                                ...prev,
-                                players: prev.players.map((x) =>
-                                  x.id === p.id ? { ...x, pitcherEligible: !x.pitcherEligible } : x
-                                ),
-                              }))
-                            }
-                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border shrink-0 transition ${
-                              p.pitcherEligible
-                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                                : 'bg-slate-900 border-slate-700 text-slate-500'
+                {aiPoolPlayerIds.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-700/80 bg-slate-950/50 px-3 py-6 text-center space-y-1">
+                    <div className="text-xs font-bold text-slate-300">
+                      추가된 선수가 없습니다
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      아래 &lsquo;전체 선수 중 추가하기&rsquo; 버튼에서 밸런싱할 선수를 선택하세요.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                    {state.players
+                      .filter((p) => aiPoolPlayerIds.includes(p.id))
+                      .map((p) => {
+                        const checked = selectedAttendees.includes(p.id);
+                        const prefs = preferredPositionsMap[p.id] || [];
+                        const isPrefOpen = openPrefPosPlayerId === p.id;
+                        return (
+                          <div
+                            key={p.id}
+                            className={`rounded-xl border transition ${
+                              checked
+                                ? 'bg-slate-950 border-slate-700'
+                                : 'bg-slate-950/40 border-slate-800/60 opacity-60'
                             }`}
                           >
-                            투수 가능
-                          </button>
-                        </div>
-                      );
-                    })}
-                </div>
+                            <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedAttendees((prev) =>
+                                    prev.includes(p.id)
+                                      ? prev.filter((id) => id !== p.id)
+                                      : [...prev, p.id]
+                                  )
+                                }
+                                className="flex items-center gap-2 text-left flex-1 min-w-0"
+                              >
+                                <div
+                                  className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                                    checked
+                                      ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                                      : 'border-slate-600'
+                                  }`}
+                                >
+                                  {checked && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="text-xs font-bold text-slate-100 truncate">
+                                    {p.name}{' '}
+                                    <span className="text-slate-400 font-normal">#{p.jerseyNumber}</span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 truncate">
+                                    {p.position} · 티어 {p.tier} · OPS {formatOps(p.batterStats.ops)}
+                                  </div>
+                                  {prefs.length > 0 && (
+                                    <div className="text-[10px] text-sky-300 font-bold truncate mt-0.5">
+                                      희망: {prefs.join(' · ')}
+                                    </div>
+                                  )}
+                                </div>
+                              </button>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setState((prev) => ({
+                                      ...prev,
+                                      players: prev.players.map((x) =>
+                                        x.id === p.id ? { ...x, pitcherEligible: !x.pitcherEligible } : x
+                                      ),
+                                    }))
+                                  }
+                                  className={`px-1.5 py-1 rounded-lg text-[10px] font-bold border shrink-0 transition ${
+                                    p.pitcherEligible
+                                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                      : 'bg-slate-900 border-slate-700 text-slate-500'
+                                  }`}
+                                >
+                                  투수 가능
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenPrefPosPlayerId((prev) => (prev === p.id ? null : p.id))
+                                  }
+                                  className={`px-1.5 py-1 rounded-lg text-[10px] font-bold border shrink-0 transition ${
+                                    isPrefOpen
+                                      ? 'bg-sky-500 text-slate-950 border-sky-400'
+                                      : prefs.length > 0
+                                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {prefs.length > 0 ? `희망(${prefs.length})` : '희망 보직'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAiPoolPlayerIds((prev) => prev.filter((id) => id !== p.id));
+                                    setSelectedAttendees((prev) => prev.filter((id) => id !== p.id));
+                                    setPreferredPositionsMap((prev) => {
+                                      const next = { ...prev };
+                                      delete next[p.id];
+                                      return next;
+                                    });
+                                    if (openPrefPosPlayerId === p.id) setOpenPrefPosPlayerId(null);
+                                    setFriendGroups((prev) =>
+                                      prev
+                                        .map((g) => ({
+                                          ...g,
+                                          memberIds: g.memberIds.filter((id) => id !== p.id),
+                                        }))
+                                        .filter((g) => g.memberIds.length >= 2)
+                                    );
+                                  }}
+                                  className="p-1 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                                  title="밸런싱 목록에서 제외"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isPrefOpen && (
+                              <div className="px-2.5 pb-2.5 pt-1.5 border-t border-slate-800/80 space-y-2">
+                                <div className="flex items-center justify-between text-[10px]">
+                                  <span className="text-slate-400 font-bold">
+                                    희망 수비 보직 (복수 선택 가능)
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    {prefs.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setPreferredPositionsMap((prev) => {
+                                            const next = { ...prev };
+                                            delete next[p.id];
+                                            return next;
+                                          })
+                                        }
+                                        className="text-rose-400 hover:text-rose-300 font-bold"
+                                      >
+                                        초기화
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => setOpenPrefPosPlayerId(null)}
+                                      className="text-emerald-400 hover:text-emerald-300 font-bold"
+                                    >
+                                      완료
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {PREFERRED_DEFENSE_POSITIONS.map((posObj) => {
+                                    const active = prefs.includes(posObj.code);
+                                    return (
+                                      <button
+                                        key={posObj.code}
+                                        type="button"
+                                        onClick={() =>
+                                          setPreferredPositionsMap((prev) => {
+                                            const cur = prev[p.id] || [];
+                                            const nextList = cur.includes(posObj.code)
+                                              ? cur.filter((c) => c !== posObj.code)
+                                              : [...cur, posObj.code];
+                                            return { ...prev, [p.id]: nextList };
+                                          })
+                                        }
+                                        className={`py-1.5 px-1.5 rounded-lg text-[10px] font-extrabold border transition ${
+                                          active
+                                            ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
+                                            : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                                        }`}
+                                      >
+                                        {posObj.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
 
                 {/* 친구 묶기 (같은 팀 그룹 + 고티어 중복 경고 배지) */}
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-2">
@@ -6453,6 +6795,8 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setModalPickPlayerIds([]);
+                    setAiModalSearch('');
+                    setAiModalTeamFilter('all');
                     setShowAddFromAllModal(true);
                   }}
                   className="w-full py-2.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-700 text-emerald-300 font-extrabold text-xs flex items-center justify-center gap-1.5 transition active:scale-95"
@@ -6516,22 +6860,46 @@ export default function App() {
                           <div className="text-slate-400">
                             평균 ERA <strong className="text-slate-200">{formatDec2(data.avgEra)}</strong>
                           </div>
+                          {data.prefTotal > 0 && (
+                            <div className="text-sky-300 font-bold">
+                              희망 보직 반영 {data.prefMatched}/{data.prefTotal}명
+                            </div>
+                          )}
                         </div>
                         <div className="space-y-1">
-                          {data.members.map((m, idx) => (
-                            <div
-                              key={m.id}
-                              className="flex items-center justify-between text-[11px] px-1.5 py-1 rounded bg-slate-950/60"
-                            >
-                              <span className="truncate text-slate-200">
-                                <span className="text-slate-500 mr-1">{idx + 1}.</span>
-                                {m.name}
-                              </span>
-                              <span className="text-[10px] text-slate-400 shrink-0">
-                                {m.position}
-                              </span>
-                            </div>
-                          ))}
+                          {data.members.map((m, idx) => {
+                            const info = data.assignedMap?.[m.id];
+                            const dispPos = info?.pos || m.position;
+                            return (
+                              <div
+                                key={m.id}
+                                className="flex items-center justify-between text-[11px] px-1.5 py-1 rounded bg-slate-950/60 gap-1"
+                              >
+                                <span className="truncate text-slate-200">
+                                  <span className="text-slate-500 mr-1">{idx + 1}.</span>
+                                  {m.name}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-bold shrink-0 px-1.5 py-0.5 rounded ${
+                                    info?.hasPrefs && info?.matched
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : info?.hasPrefs && !info?.matched
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'text-slate-400'
+                                  }`}
+                                  title={
+                                    info?.hasPrefs
+                                      ? info?.matched
+                                        ? '희망 보직 반영됨'
+                                        : '중복으로 빈 포지션 배정'
+                                      : '배정 수비 포지션'
+                                  }
+                                >
+                                  {dispPos}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     ))}
@@ -8661,107 +9029,205 @@ export default function App() {
         )}
 
         {/* Tab 3: Add Players From Entire Roster Modal */}
-        {showAddFromAllModal && (
-          <div className="fixed inset-0 z-50 bg-slate-950/85 flex items-end sm:items-center justify-center p-3">
-            <div className="w-full max-w-[390px] max-h-[82vh] bg-slate-900 border border-slate-700 rounded-2xl p-4 flex flex-col space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-black text-slate-50">전체 선수 중 추가하기</h3>
-                  <p className="text-[11px] text-slate-400">
-                    AI 팀 밸런싱 명단에 넣을 선수를 선택하세요
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAddFromAllModal(false)}
-                  className="p-1 text-slate-400 hover:text-slate-100"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
+        {showAddFromAllModal && (() => {
+          const q = aiModalSearch.trim().toLowerCase();
+          const filteredModalPlayers = [...state.players]
+            .filter((p) => {
+              if (aiModalTeamFilter === 'our' && p.team !== 'our') return false;
+              if (aiModalTeamFilter === 'opponent' && p.team !== 'opponent') return false;
+              if (aiModalTeamFilter === 'unassigned' && p.team !== 'unassigned') return false;
+              if (q) {
+                const nameMatch = (p.name || '').toLowerCase().includes(q);
+                const numMatch = String(p.jerseyNumber || '').includes(q);
+                if (!nameMatch && !numMatch) return false;
+              }
+              return true;
+            })
+            .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ko'));
+          const selectableIds = filteredModalPlayers
+            .filter((p) => !aiPoolPlayerIds.includes(p.id))
+            .map((p) => p.id);
+          const allSelectablePicked =
+            selectableIds.length > 0 &&
+            selectableIds.every((id) => modalPickPlayerIds.includes(id));
 
-              <div className="space-y-1.5 overflow-y-auto flex-1 pr-1">
-                {state.players.map((p) => {
-                  const alreadyInPool = aiPoolPlayerIds.includes(p.id);
-                  const picked = modalPickPlayerIds.includes(p.id);
-                  return (
+          return (
+            <div className="fixed inset-0 z-50 bg-slate-950/85 flex items-end sm:items-center justify-center p-3">
+              <div className="w-full max-w-[390px] max-h-[85vh] bg-slate-900 border border-slate-700 rounded-2xl p-4 flex flex-col space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-black text-slate-50">전체 선수 중 추가하기</h3>
+                    <p className="text-[11px] text-slate-400">
+                      전체 {state.players.length}명 중 AI 팀 밸런싱에 넣을 선수를 선택하세요
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddFromAllModal(false)}
+                    className="p-1 text-slate-400 hover:text-slate-100"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {/* Search Input */}
+                <input
+                  type="text"
+                  value={aiModalSearch}
+                  onChange={(e) => setAiModalSearch(e.target.value)}
+                  placeholder="이름 또는 등번호 검색..."
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+
+                {/* Team Filter Tabs (Default: 전체) */}
+                <div className="grid grid-cols-4 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                  {[
+                    { key: 'all', label: `전체 (${state.players.length})` },
+                    { key: 'our', label: '우리팀' },
+                    { key: 'opponent', label: '상대팀' },
+                    { key: 'unassigned', label: '미배정' },
+                  ].map((tab) => (
                     <button
-                      key={p.id}
+                      key={tab.key}
                       type="button"
-                      disabled={alreadyInPool}
-                      onClick={() =>
-                        setModalPickPlayerIds((prev) =>
-                          prev.includes(p.id)
-                            ? prev.filter((id) => id !== p.id)
-                            : [...prev, p.id]
-                        )
-                      }
-                      className={`w-full p-2.5 rounded-xl border flex items-center justify-between text-left transition ${
-                        alreadyInPool
-                          ? 'bg-slate-950/40 border-slate-800/60 opacity-50 cursor-not-allowed'
-                          : picked
-                          ? 'bg-emerald-500/15 border-emerald-500/50'
-                          : 'bg-slate-950 border-slate-800 hover:border-slate-600'
+                      onClick={() => setAiModalTeamFilter(tab.key)}
+                      className={`py-1.5 px-1 rounded-lg text-[10px] font-extrabold transition truncate ${
+                        aiModalTeamFilter === tab.key
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div
-                          className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
-                            alreadyInPool || picked
-                              ? 'bg-emerald-500 border-emerald-400 text-slate-950'
-                              : 'border-slate-600'
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Quick Select / Clear Row */}
+                <div className="flex items-center justify-between text-[11px] px-0.5">
+                  <span className="text-slate-400">
+                    표시 {filteredModalPlayers.length}명 · 선택{' '}
+                    <span className="text-emerald-400 font-bold">{modalPickPlayerIds.length}명</span>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={selectableIds.length === 0}
+                      onClick={() => {
+                        if (allSelectablePicked) {
+                          setModalPickPlayerIds((prev) =>
+                            prev.filter((id) => !selectableIds.includes(id))
+                          );
+                        } else {
+                          setModalPickPlayerIds((prev) =>
+                            Array.from(new Set([...prev, ...selectableIds]))
+                          );
+                        }
+                      }}
+                      className="text-emerald-400 hover:text-emerald-300 font-bold disabled:text-slate-600"
+                    >
+                      {allSelectablePicked ? '목록 해제' : '목록 전체 선택'}
+                    </button>
+                    {modalPickPlayerIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setModalPickPlayerIds([])}
+                        className="text-slate-400 hover:text-rose-400 font-bold"
+                      >
+                        초기화
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 overflow-y-auto flex-1 pr-1">
+                  {filteredModalPlayers.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500">
+                      조건에 맞는 선수가 없습니다.
+                    </div>
+                  ) : (
+                    filteredModalPlayers.map((p) => {
+                      const alreadyInPool = aiPoolPlayerIds.includes(p.id);
+                      const picked = modalPickPlayerIds.includes(p.id);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          disabled={alreadyInPool}
+                          onClick={() =>
+                            setModalPickPlayerIds((prev) =>
+                              prev.includes(p.id)
+                                ? prev.filter((id) => id !== p.id)
+                                : [...prev, p.id]
+                            )
+                          }
+                          className={`w-full p-2.5 rounded-xl border flex items-center justify-between text-left transition ${
+                            alreadyInPool
+                              ? 'bg-slate-950/40 border-slate-800/60 opacity-50 cursor-not-allowed'
+                              : picked
+                              ? 'bg-emerald-500/15 border-emerald-500/50'
+                              : 'bg-slate-950 border-slate-800 hover:border-slate-600'
                           }`}
                         >
-                          {(alreadyInPool || picked) && <Check className="w-3.5 h-3.5 stroke-[3]" />}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-slate-100 truncate">
-                            {p.name} <span className="text-slate-400 font-normal">#{p.jerseyNumber}</span>
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                                alreadyInPool || picked
+                                  ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                                  : 'border-slate-600'
+                              }`}
+                            >
+                              {(alreadyInPool || picked) && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-100 truncate">
+                                {p.name} <span className="text-slate-400 font-normal">#{p.jerseyNumber}</span>
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {p.team === 'our' ? '우리팀' : p.team === 'opponent' ? '상대팀' : '미배정'} · {p.position} · 티어 {p.tier} · OPS {formatOps(p.batterStats.ops)}
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-[10px] text-slate-400">
-                            {p.team === 'our' ? '우리팀' : p.team === 'opponent' ? '상대팀' : '미배정'} · {p.position} · 티어 {p.tier}
-                          </div>
-                        </div>
-                      </div>
-                      {alreadyInPool && (
-                        <span className="text-[10px] font-bold text-emerald-400 shrink-0">
-                          포함됨
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+                          {alreadyInPool && (
+                            <span className="text-[10px] font-bold text-emerald-400 shrink-0">
+                              포함됨
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
 
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowAddFromAllModal(false)}
-                  className="py-2.5 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs"
-                >
-                  취소
-                </button>
-                <button
-                  type="button"
-                  disabled={modalPickPlayerIds.length === 0}
-                  onClick={() => {
-                    setAiPoolPlayerIds((prev) => Array.from(new Set([...prev, ...modalPickPlayerIds])));
-                    setSelectedAttendees((prev) => Array.from(new Set([...prev, ...modalPickPlayerIds])));
-                    setShowAddFromAllModal(false);
-                    showToast(`${modalPickPlayerIds.length}명의 선수가 AI 팀 밸런싱에 추가되었습니다`, 'emerald');
-                  }}
-                  className={`py-2.5 rounded-xl font-extrabold text-xs transition ${
-                    modalPickPlayerIds.length === 0
-                      ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                      : 'bg-emerald-500 hover:bg-emerald-600 text-slate-950'
-                  }`}
-                >
-                  선택 추가 ({modalPickPlayerIds.length}명)
-                </button>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddFromAllModal(false)}
+                    className="py-2.5 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs"
+                  >
+                    취소
+                  </button>
+                  <button
+                    type="button"
+                    disabled={modalPickPlayerIds.length === 0}
+                    onClick={() => {
+                      setAiPoolPlayerIds((prev) => Array.from(new Set([...prev, ...modalPickPlayerIds])));
+                      setSelectedAttendees((prev) => Array.from(new Set([...prev, ...modalPickPlayerIds])));
+                      setShowAddFromAllModal(false);
+                      showToast(`${modalPickPlayerIds.length}명의 선수가 AI 팀 밸런싱에 추가되었습니다`, 'emerald');
+                    }}
+                    className={`py-2.5 rounded-xl font-extrabold text-xs transition ${
+                      modalPickPlayerIds.length === 0
+                        ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                        : 'bg-emerald-500 hover:bg-emerald-600 text-slate-950'
+                    }`}
+                  >
+                    선택 추가 ({modalPickPlayerIds.length}명)
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Tab 5: Share Stat Card Modal */}
         {showShareCardModal && statPlayer && (
