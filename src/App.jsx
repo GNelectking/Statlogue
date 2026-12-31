@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.13';
+const APP_VERSION = 'Beta 1.9.15';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -4089,6 +4089,132 @@ export default function App() {
     showToast('경기 기록이 수정되어 스탯에 반영되었습니다', 'emerald');
   };
 
+  // Tab 3: Shared AI Team Evaluation Helpers
+  const getAiPlayerPower = (p) => {
+    const tierScore = p.tier === 'S' ? 92 : p.tier === 'A' ? 80 : p.tier === 'B' ? 68 : 56;
+    const opsBonus = p.batterStats.ops * 20;
+    const eraBonus =
+      p.pitcherEligible && p.pitcherRaw.pitchingOuts > 0 && Number.isFinite(p.pitcherStats.era)
+        ? Math.max(0, 15 - p.pitcherStats.era * 2)
+        : 0;
+    return tierScore + opsBonus + eraBonus;
+  };
+
+  const getAiPlayerPrefs = (p) => preferredPositionsMap[p.id] || [];
+  const canAiPlayerStartPitch = (p) => getAiPlayerPrefs(p).includes('P');
+
+  const assignPositionsForAiTeam = (members) => {
+    const defenseSlots = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
+    const fielderSlots = ['C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
+    const usedSlots = new Set();
+    const assignedMap = {};
+
+    // 1) Players with preferred positions: most-constrained (fewest choices) first, battery P/C prioritized
+    const withPrefs = members
+      .filter((m) => getAiPlayerPrefs(m).length > 0)
+      .sort((a, b) => {
+        const pa = getAiPlayerPrefs(a);
+        const pb = getAiPlayerPrefs(b);
+        if (pa.length !== pb.length) return pa.length - pb.length;
+        const aBattery = pa.includes('P') || pa.includes('C') ? 0 : 1;
+        const bBattery = pb.includes('P') || pb.includes('C') ? 0 : 1;
+        if (aBattery !== bBattery) return aBattery - bBattery;
+        return getAiPlayerPower(b) - getAiPlayerPower(a);
+      });
+
+    const unmatchedPrefMembers = [];
+    withPrefs.forEach((m) => {
+      const prefs = getAiPlayerPrefs(m);
+      const openPref =
+        prefs.find((pos) => defenseSlots.includes(pos) && !usedSlots.has(pos)) ||
+        (prefs.includes('DH') ? 'DH' : null);
+      if (openPref) {
+        if (openPref !== 'DH') usedSlots.add(openPref);
+        assignedMap[m.id] = { pos: openPref, matched: true, hasPrefs: true };
+      } else {
+        unmatchedPrefMembers.push(m);
+      }
+    });
+
+    // 2) Remaining players (no prefs or all prefs already taken)
+    // NEVER assign 'P' unless the player explicitly selected '선발' (canAiPlayerStartPitch)
+    const noPrefs = members.filter((m) => getAiPlayerPrefs(m).length === 0);
+    const remaining = [...noPrefs, ...unmatchedPrefMembers];
+
+    remaining.forEach((m) => {
+      const hasPrefs = getAiPlayerPrefs(m).length > 0;
+      const allowedSlots = canAiPlayerStartPitch(m) ? defenseSlots : fielderSlots;
+      let chosen = null;
+      if (canAiPlayerStartPitch(m) && !usedSlots.has('P')) {
+        chosen = 'P';
+      } else if (m.position && allowedSlots.includes(m.position) && !usedSlots.has(m.position)) {
+        chosen = m.position;
+      } else {
+        chosen = allowedSlots.find((s) => !usedSlots.has(s)) || 'DH';
+      }
+      if (chosen !== 'DH') usedSlots.add(chosen);
+      assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs };
+    });
+
+    const prefTotal = withPrefs.length;
+    const prefMatched = withPrefs.filter((m) => assignedMap[m.id]?.matched).length;
+    return { assignedMap, prefTotal, prefMatched };
+  };
+
+  const buildAiResultFromTeams = (teamAMembers, teamBMembers) => {
+    const calcSummary = (members) => {
+      const { assignedMap, prefTotal, prefMatched } = assignPositionsForAiTeam(members);
+      const avgOps =
+        members.length > 0 ? members.reduce((s, m) => s + m.batterStats.ops, 0) / members.length : 0;
+      const assignedStarter = members.find(
+        (m) => assignedMap[m.id]?.pos === 'P' && canAiPlayerStartPitch(m)
+      );
+      const starterCandidates = members.filter((m) => canAiPlayerStartPitch(m));
+      const starter = assignedStarter || starterCandidates[0] || null;
+      const pitchers = members.filter((m) => canAiPlayerStartPitch(m) || m.pitcherEligible);
+      const validEras = pitchers
+        .filter((m) => m.pitcherRaw.pitchingOuts > 0 && Number.isFinite(m.pitcherStats.era))
+        .map((m) => m.pitcherStats.era);
+      const avgEra = validEras.length > 0 ? validEras.reduce((a, b) => a + b, 0) / validEras.length : 0;
+      const totalPower = members.reduce((s, m) => s + getAiPlayerPower(m), 0);
+      return { members, starter, avgOps, avgEra, totalPower, assignedMap, prefTotal, prefMatched };
+    };
+
+    const sumA = calcSummary(teamAMembers);
+    const sumB = calcSummary(teamBMembers);
+    const totalP = sumA.totalPower + sumB.totalPower;
+    const probA = totalP > 0 ? Number(((sumA.totalPower / totalP) * 100).toFixed(1)) : 50.0;
+    const probB = Number((100 - probA).toFixed(1));
+    return { teamA: sumA, teamB: sumB, probA, probB };
+  };
+
+  // Manual swap/move player between AI Team A and Team B with live win-prob & position recalculation
+  const handleMoveAiPlayer = (playerId, fromTeam) => {
+    if (!aiResult) return;
+    const curA = aiResult.teamA.members;
+    const curB = aiResult.teamB.members;
+    let movedPlayer = null;
+    let nextA = curA;
+    let nextB = curB;
+    if (fromTeam === 'A') {
+      movedPlayer = curA.find((m) => m.id === playerId);
+      if (!movedPlayer) return;
+      nextA = curA.filter((m) => m.id !== playerId);
+      nextB = [...curB, movedPlayer];
+    } else {
+      movedPlayer = curB.find((m) => m.id === playerId);
+      if (!movedPlayer) return;
+      nextB = curB.filter((m) => m.id !== playerId);
+      nextA = [...curA, movedPlayer];
+    }
+    const nextResult = buildAiResultFromTeams(nextA, nextB);
+    setAiResult(nextResult);
+    showToast(
+      `${movedPlayer.name} → ${fromTeam === 'A' ? 'B팀' : 'A팀'} 이동 (A ${nextResult.probA}% : B ${nextResult.probB}%)`,
+      'emerald'
+    );
+  };
+
   // Tab 3: AI Team Generator
   const handleGenerateAiTeams = () => {
     const pool = state.players.filter((p) => selectedAttendees.includes(p.id));
@@ -4098,15 +4224,10 @@ export default function App() {
     }
     setIsShuffling(true);
     setTimeout(() => {
-      const getPower = (p) => {
-        const tierScore = p.tier === 'S' ? 92 : p.tier === 'A' ? 80 : p.tier === 'B' ? 68 : 56;
-        const opsBonus = p.batterStats.ops * 20;
-        const eraBonus =
-          p.pitcherEligible && p.pitcherRaw.pitchingOuts > 0 && Number.isFinite(p.pitcherStats.era)
-            ? Math.max(0, 15 - p.pitcherStats.era * 2)
-            : 0;
-        return tierScore + opsBonus + eraBonus;
-      };
+      const getPower = getAiPlayerPower;
+      const getPrefs = getAiPlayerPrefs;
+      const canStartPitch = canAiPlayerStartPitch;
+      const assignPositionsForTeam = assignPositionsForAiTeam;
 
       const teamA = [];
       const teamB = [];
@@ -4128,71 +4249,6 @@ export default function App() {
 
       const ungrouped = pool.filter((p) => !groupedIds.has(p.id));
 
-      const getPrefs = (p) => preferredPositionsMap[p.id] || [];
-      const canPitch = (p) => Boolean(p.pitcherEligible) || getPrefs(p).includes('P');
-
-      const assignPositionsForTeam = (members) => {
-        const defenseSlots = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
-        const fielderSlots = ['C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
-        const usedSlots = new Set();
-        const assignedMap = {};
-
-        // 1) Players with preferred positions: most-constrained (fewest choices) first, battery P/C prioritized
-        const withPrefs = members
-          .filter((m) => getPrefs(m).length > 0)
-          .sort((a, b) => {
-            const pa = getPrefs(a);
-            const pb = getPrefs(b);
-            if (pa.length !== pb.length) return pa.length - pb.length;
-            const aBattery = pa.includes('P') || pa.includes('C') ? 0 : 1;
-            const bBattery = pb.includes('P') || pb.includes('C') ? 0 : 1;
-            if (aBattery !== bBattery) return aBattery - bBattery;
-            return getPower(b) - getPower(a);
-          });
-
-        const unmatchedPrefMembers = [];
-        withPrefs.forEach((m) => {
-          const prefs = getPrefs(m);
-          const openPref =
-            prefs.find((pos) => defenseSlots.includes(pos) && !usedSlots.has(pos)) ||
-            (prefs.includes('DH') ? 'DH' : null);
-          if (openPref) {
-            if (openPref !== 'DH') usedSlots.add(openPref);
-            assignedMap[m.id] = { pos: openPref, matched: true, hasPrefs: true };
-          } else {
-            unmatchedPrefMembers.push(m);
-          }
-        });
-
-        // 2) Remaining players (no prefs or all prefs already taken)
-        // NEVER assign 'P' unless the player is actually pitcher-capable (canPitch)
-        const noPrefs = members.filter((m) => getPrefs(m).length === 0);
-        const remaining = [...noPrefs, ...unmatchedPrefMembers].sort((a, b) => {
-          const ap = canPitch(a) ? 0 : 1;
-          const bp = canPitch(b) ? 0 : 1;
-          return ap - bp;
-        });
-
-        remaining.forEach((m) => {
-          const hasPrefs = getPrefs(m).length > 0;
-          const allowedSlots = canPitch(m) ? defenseSlots : fielderSlots;
-          let chosen = null;
-          if (canPitch(m) && !usedSlots.has('P')) {
-            chosen = 'P';
-          } else if (m.position && allowedSlots.includes(m.position) && !usedSlots.has(m.position)) {
-            chosen = m.position;
-          } else {
-            chosen = allowedSlots.find((s) => !usedSlots.has(s)) || 'DH';
-          }
-          if (chosen !== 'DH') usedSlots.add(chosen);
-          assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs };
-        });
-
-        const prefTotal = withPrefs.length;
-        const prefMatched = withPrefs.filter((m) => assignedMap[m.id]?.matched).length;
-        return { assignedMap, prefTotal, prefMatched };
-      };
-
       const scoreTeamWithUnit = (targetTeam, otherTeam, members) => {
         const nextTeam = [...targetTeam, ...members];
         const sumNext = nextTeam.reduce((acc, x) => acc + getPower(x), 0);
@@ -4203,25 +4259,30 @@ export default function App() {
         const { prefTotal, prefMatched } = assignPositionsForTeam(nextTeam);
         const unmatchedPenalty = (prefTotal - prefMatched) * 28;
 
-        // Battery coverage: strongly spread pitcher-capable (투수 가능 or 희망 선발) and catcher candidates across both teams
-        const hasPitcher = nextTeam.some((m) => canPitch(m));
+        // Battery coverage: strongly spread starter ('선발') and catcher ('포수') candidates across both teams
+        const hasStarter = nextTeam.some((m) => canStartPitch(m));
         const hasC = nextTeam.some((m) => getPrefs(m).includes('C'));
-        const unitHasPitcher = members.some((m) => canPitch(m));
-        const unitWantsP = members.some((m) => getPrefs(m).includes('P'));
+        const unitWantsStarter = members.some((m) => canStartPitch(m));
         const unitWantsC = members.some((m) => getPrefs(m).includes('C'));
-        const targetAlreadyHasPitcher = targetTeam.some((m) => canPitch(m));
-        const targetAlreadyHasPrefP = targetTeam.some((m) => getPrefs(m).includes('P'));
+        const targetAlreadyHasStarter = targetTeam.some((m) => canStartPitch(m));
         const targetAlreadyHasC = targetTeam.some((m) => getPrefs(m).includes('C'));
         let batteryPenalty = 0;
-        if (unitHasPitcher && targetAlreadyHasPitcher && !otherTeam.some((m) => canPitch(m))) {
-          batteryPenalty += 90;
-        } else if (unitWantsP && targetAlreadyHasPrefP && !otherTeam.some((m) => getPrefs(m).includes('P'))) {
-          batteryPenalty += 55;
+        if (unitWantsStarter && targetAlreadyHasStarter && !otherTeam.some((m) => canStartPitch(m))) {
+          batteryPenalty += 95;
         }
         if (unitWantsC && targetAlreadyHasC && !otherTeam.some((m) => getPrefs(m).includes('C'))) {
           batteryPenalty += 45;
         }
-        const coverageBonus = (hasPitcher ? -6 : 0) + (hasC ? -4 : 0);
+        // Gently spread bullpen-eligible ('투수 가능') players across both teams without making them starters
+        const unitHasBullpen = members.some((m) => Boolean(m.pitcherEligible));
+        if (
+          unitHasBullpen &&
+          targetTeam.filter((m) => m.pitcherEligible).length >
+            otherTeam.filter((m) => m.pitcherEligible).length
+        ) {
+          batteryPenalty += 12;
+        }
+        const coverageBonus = (hasStarter ? -6 : 0) + (hasC ? -4 : 0);
 
         const sizeDiffPenalty = Math.max(0, nextTeam.length - otherTeam.length - 1) * 30;
         return powerDiff + unmatchedPenalty + batteryPenalty + coverageBonus + sizeDiffPenalty;
@@ -4249,9 +4310,9 @@ export default function App() {
           .sort((a, b) => b.power - a.power)
           .forEach((u) => assignUnit(u.members));
 
-        // Prioritize starter/catcher preference candidates, then bullpen/pitcher-eligible, then fielders
+        // Prioritize starter/catcher preference candidates, then bullpen-eligible, then fielders
         const batteryPref = ungrouped
-          .filter((p) => getPrefs(p).includes('P') || getPrefs(p).includes('C'))
+          .filter((p) => canStartPitch(p) || getPrefs(p).includes('C'))
           .sort((a, b) => getPower(b) - getPower(a));
         const batteryIds = new Set(batteryPref.map((p) => p.id));
         const pitchers = ungrouped
@@ -4267,25 +4328,25 @@ export default function App() {
           });
         [...batteryPref, ...pitchers, ...fielders].forEach((p) => assignUnit([p]));
       } else {
-        // Weighted random draft: shuffle friend groups first, spread pitcher-capable players evenly, then shuffle remaining by tier
+        // Weighted random draft: shuffle friend groups first, spread starter candidates evenly, then shuffle remaining by tier
         activeGroupUnits
           .sort(() => Math.random() - 0.5)
           .forEach((u) => assignUnit(u.members));
 
-        const draftPitchers = ungrouped.filter((p) => canPitch(p)).sort(() => Math.random() - 0.5);
-        const draftPitcherIds = new Set(draftPitchers.map((p) => p.id));
-        draftPitchers.forEach((p) => {
-          const aPitchers = teamA.filter((m) => canPitch(m)).length;
-          const bPitchers = teamB.filter((m) => canPitch(m)).length;
-          if (aPitchers < bPitchers && teamA.length < targetMaxPerTeam) teamA.push(p);
-          else if (bPitchers < aPitchers && teamB.length < targetMaxPerTeam) teamB.push(p);
+        const draftStarters = ungrouped.filter((p) => canStartPitch(p)).sort(() => Math.random() - 0.5);
+        const draftStarterIds = new Set(draftStarters.map((p) => p.id));
+        draftStarters.forEach((p) => {
+          const aStarters = teamA.filter((m) => canStartPitch(m)).length;
+          const bStarters = teamB.filter((m) => canStartPitch(m)).length;
+          if (aStarters < bStarters && teamA.length < targetMaxPerTeam) teamA.push(p);
+          else if (bStarters < aStarters && teamB.length < targetMaxPerTeam) teamB.push(p);
           else if (teamA.length <= teamB.length) teamA.push(p);
           else teamB.push(p);
         });
 
         ['S', 'A', 'B', 'C'].forEach((tier) => {
           const group = ungrouped
-            .filter((p) => !draftPitcherIds.has(p.id) && p.tier === tier)
+            .filter((p) => !draftStarterIds.has(p.id) && p.tier === tier)
             .sort(() => Math.random() - 0.5);
           group.forEach((p) => {
             if (teamA.length <= teamB.length) teamA.push(p);
@@ -4294,28 +4355,7 @@ export default function App() {
         });
       }
 
-      const calcTeamSummary = (members) => {
-        const { assignedMap, prefTotal, prefMatched } = assignPositionsForTeam(members);
-        const avgOps =
-          members.length > 0 ? members.reduce((s, m) => s + m.batterStats.ops, 0) / members.length : 0;
-        const assignedStarter = members.find((m) => assignedMap[m.id]?.pos === 'P' && canPitch(m));
-        const pitchers = members.filter((m) => canPitch(m));
-        const starter = assignedStarter || pitchers[0] || null;
-        const validEras = pitchers
-          .filter((m) => m.pitcherRaw.pitchingOuts > 0 && Number.isFinite(m.pitcherStats.era))
-          .map((m) => m.pitcherStats.era);
-        const avgEra = validEras.length > 0 ? validEras.reduce((a, b) => a + b, 0) / validEras.length : 0;
-        const totalPower = members.reduce((s, m) => s + getPower(m), 0);
-        return { members, starter, avgOps, avgEra, totalPower, assignedMap, prefTotal, prefMatched };
-      };
-
-      const sumA = calcTeamSummary(teamA);
-      const sumB = calcTeamSummary(teamB);
-      const totalP = Math.max(1, sumA.totalPower + sumB.totalPower);
-      const probA = Number(((sumA.totalPower / totalP) * 100).toFixed(1));
-      const probB = Number((100 - probA).toFixed(1));
-
-      setAiResult({ teamA: sumA, teamB: sumB, probA, probB });
+      setAiResult(buildAiResultFromTeams(teamA, teamB));
       setIsShuffling(false);
       showToast('AI 팀 밸런싱 배정이 완료되었습니다!', 'emerald');
     }, 400);
@@ -6892,14 +6932,17 @@ export default function App() {
                         style={{ width: `${aiResult.probB}%` }}
                       />
                     </div>
+                    <div className="text-[10px] text-slate-400 text-center">
+                      선수를 누르면 반대 팀으로 이동하며 승률·보직이 실시간 변경됩니다
+                    </div>
                   </div>
 
                   {/* Side-by-Side Team Cards */}
                   <div className="grid grid-cols-2 gap-2.5">
                     {[
-                      { label: 'A팀', data: aiResult.teamA, accent: 'text-emerald-400 border-emerald-500/30' },
-                      { label: 'B팀', data: aiResult.teamB, accent: 'text-sky-400 border-sky-500/30' },
-                    ].map(({ label, data, accent }) => (
+                      { teamKey: 'A', label: 'A팀', data: aiResult.teamA, accent: 'text-emerald-400 border-emerald-500/30' },
+                      { teamKey: 'B', label: 'B팀', data: aiResult.teamB, accent: 'text-sky-400 border-sky-500/30' },
+                    ].map(({ teamKey, label, data, accent }) => (
                       <div
                         key={label}
                         className={`bg-slate-900 border ${accent.split(' ')[1]} rounded-2xl p-3 space-y-2`}
@@ -6918,7 +6961,7 @@ export default function App() {
                               data.starter ? 'text-amber-300' : 'text-rose-400'
                             }`}
                           >
-                            선발: {data.starter ? data.starter.name : '투수 없음'}
+                            선발: {data.starter ? data.starter.name : '선발 없음'}
                           </div>
                           <div className="text-slate-400">
                             평균 OPS <strong className="text-slate-200">{formatOps(data.avgOps)}</strong>
@@ -6937,33 +6980,32 @@ export default function App() {
                             const info = data.assignedMap?.[m.id];
                             const dispPos = info?.pos || m.position;
                             return (
-                              <div
+                              <button
                                 key={m.id}
-                                className="flex items-center justify-between text-[11px] px-1.5 py-1 rounded bg-slate-950/60 gap-1"
+                                type="button"
+                                onClick={() => handleMoveAiPlayer(m.id, teamKey)}
+                                title={`${teamKey === 'A' ? 'B팀' : 'A팀'}으로 이동`}
+                                className="w-full flex items-center justify-between text-[11px] px-1.5 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-800/80 border border-transparent hover:border-slate-700 gap-1 transition active:scale-[0.98] text-left"
                               >
                                 <span className="truncate text-slate-200">
                                   <span className="text-slate-500 mr-1">{idx + 1}.</span>
                                   {m.name}
                                 </span>
-                                <span
-                                  className={`text-[10px] font-bold shrink-0 px-1.5 py-0.5 rounded ${
-                                    info?.hasPrefs && info?.matched
-                                      ? 'bg-emerald-500/20 text-emerald-300'
-                                      : info?.hasPrefs && !info?.matched
-                                      ? 'bg-amber-500/20 text-amber-300'
-                                      : 'text-slate-400'
-                                  }`}
-                                  title={
-                                    info?.hasPrefs
-                                      ? info?.matched
-                                        ? '희망 보직 반영됨'
-                                        : '중복으로 빈 포지션 배정'
-                                      : '배정 수비 포지션'
-                                  }
-                                >
-                                  {dispPos}
+                                <span className="flex items-center gap-1 shrink-0">
+                                  <span
+                                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                      info?.hasPrefs && info?.matched
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : info?.hasPrefs && !info?.matched
+                                        ? 'bg-amber-500/20 text-amber-300'
+                                        : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {dispPos}
+                                  </span>
+                                  <ArrowLeftRight className="w-3 h-3 text-slate-500" />
                                 </span>
-                              </div>
+                              </button>
                             );
                           })}
                         </div>
