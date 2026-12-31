@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.16';
+const APP_VERSION = 'Beta 1.9.17';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -1434,6 +1434,9 @@ export default function App() {
   const [aiModalTeamFilter, setAiModalTeamFilter] = useState('all');
   const [preferredPositionsMap, setPreferredPositionsMap] = useState({}); // { [playerId]: string[] }
   const [openPrefPosPlayerId, setOpenPrefPosPlayerId] = useState(null);
+  const [lockedPositionMap, setLockedPositionMap] = useState({}); // { [playerId]: 'P' | 'C' | ... | 'DH' }
+  const [prefLockMode, setPrefLockMode] = useState(false);
+  const [swapPosTarget, setSwapPosTarget] = useState(null); // { teamKey: 'A' | 'B', playerId: string } | null
   const [aiMode, setAiMode] = useState('balanced'); // 'balanced' | 'weighted'
   const [isShuffling, setIsShuffling] = useState(false);
   const [aiResult, setAiResult] = useState(null);
@@ -1826,6 +1829,13 @@ export default function App() {
     const allIds = state.players.map((p) => p.id);
     setAiPoolPlayerIds((prev) => prev.filter((id) => allIds.includes(id)));
     setSelectedAttendees((prev) => prev.filter((id) => allIds.includes(id)));
+    setLockedPositionMap((prev) => {
+      const next = {};
+      Object.entries(prev).forEach(([pid, pos]) => {
+        if (allIds.includes(pid)) next[pid] = pos;
+      });
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
   }, [state.players]);
 
   // Keep selectedStatPlayerId valid
@@ -4101,7 +4111,9 @@ export default function App() {
   };
 
   const getAiPlayerPrefs = (p) => preferredPositionsMap[p.id] || [];
-  const canAiPlayerStartPitch = (p) => getAiPlayerPrefs(p).includes('P');
+  const getAiPlayerLockedPos = (p) => lockedPositionMap[p.id] || null;
+  const canAiPlayerStartPitch = (p) =>
+    getAiPlayerLockedPos(p) === 'P' || getAiPlayerPrefs(p).includes('P');
 
   const assignPositionsForAiTeam = (members) => {
     const defenseSlots = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
@@ -4109,25 +4121,40 @@ export default function App() {
     const usedSlots = new Set();
     const assignedMap = {};
 
-    // 0) Lock Starting Pitcher ('P') FIRST among players who selected '선발' in 희망 보직
-    // This guarantees the team's starter is always assigned 'P' (never simultaneously SS/2B/etc.)
-    const starterPool = members
-      .filter((m) => canAiPlayerStartPitch(m))
-      .sort((a, b) => {
-        const pa = getAiPlayerPrefs(a).length;
-        const pb = getAiPlayerPrefs(b).length;
-        if (pa !== pb) return pa - pb; // Prefer player who ONLY picked '선발'
-        return getAiPlayerPower(b) - getAiPlayerPower(a);
-      });
-    if (starterPool.length > 0) {
-      const chosenStarter = starterPool[0];
-      usedSlots.add('P');
-      assignedMap[chosenStarter.id] = { pos: 'P', matched: true, hasPrefs: true };
+    // 0) Absolute Priority: Players with a LOCKED position (보직 고정 🔒)
+    const lockedMembers = members
+      .filter((m) => Boolean(getAiPlayerLockedPos(m)))
+      .sort((a, b) => getAiPlayerPower(b) - getAiPlayerPower(a));
+    lockedMembers.forEach((m) => {
+      const lockPos = getAiPlayerLockedPos(m);
+      if (lockPos === 'DH') {
+        assignedMap[m.id] = { pos: 'DH', matched: true, hasPrefs: true, locked: true };
+      } else if (defenseSlots.includes(lockPos) && !usedSlots.has(lockPos)) {
+        usedSlots.add(lockPos);
+        assignedMap[m.id] = { pos: lockPos, matched: true, hasPrefs: true, locked: true };
+      }
+    });
+
+    // 0.5) Lock Starting Pitcher ('P') FIRST if not already taken by a locked starter
+    if (!usedSlots.has('P')) {
+      const starterPool = members
+        .filter((m) => !assignedMap[m.id] && canAiPlayerStartPitch(m))
+        .sort((a, b) => {
+          const pa = getAiPlayerPrefs(a).length;
+          const pb = getAiPlayerPrefs(b).length;
+          if (pa !== pb) return pa - pb; // Prefer player who ONLY picked '선발'
+          return getAiPlayerPower(b) - getAiPlayerPower(a);
+        });
+      if (starterPool.length > 0) {
+        const chosenStarter = starterPool[0];
+        usedSlots.add('P');
+        assignedMap[chosenStarter.id] = { pos: 'P', matched: true, hasPrefs: true, locked: false };
+      }
     }
 
     // 1) Remaining players with preferred positions: most-constrained (fewest choices) first, catcher prioritized
     const withPrefs = members
-      .filter((m) => getAiPlayerPrefs(m).length > 0 && !assignedMap[m.id])
+      .filter((m) => (getAiPlayerPrefs(m).length > 0 || Boolean(getAiPlayerLockedPos(m))) && !assignedMap[m.id])
       .sort((a, b) => {
         const pa = getAiPlayerPrefs(a);
         const pb = getAiPlayerPrefs(b);
@@ -4146,18 +4173,20 @@ export default function App() {
         (prefs.includes('DH') ? 'DH' : null);
       if (openPref) {
         if (openPref !== 'DH') usedSlots.add(openPref);
-        assignedMap[m.id] = { pos: openPref, matched: true, hasPrefs: true };
+        assignedMap[m.id] = { pos: openPref, matched: true, hasPrefs: true, locked: false };
       } else {
         unmatchedPrefMembers.push(m);
       }
     });
 
     // 2) Remaining players (no prefs or all prefs already taken) — field positions only (P is already locked or unavailable)
-    const noPrefs = members.filter((m) => getAiPlayerPrefs(m).length === 0 && !assignedMap[m.id]);
+    const noPrefs = members.filter(
+      (m) => getAiPlayerPrefs(m).length === 0 && !getAiPlayerLockedPos(m) && !assignedMap[m.id]
+    );
     const remaining = [...noPrefs, ...unmatchedPrefMembers];
 
     remaining.forEach((m) => {
-      const hasPrefs = getAiPlayerPrefs(m).length > 0;
+      const hasPrefs = getAiPlayerPrefs(m).length > 0 || Boolean(getAiPlayerLockedPos(m));
       let chosen = null;
       if (m.position && fielderSlots.includes(m.position) && !usedSlots.has(m.position)) {
         chosen = m.position;
@@ -4165,10 +4194,12 @@ export default function App() {
         chosen = fielderSlots.find((s) => !usedSlots.has(s)) || 'DH';
       }
       if (chosen !== 'DH') usedSlots.add(chosen);
-      assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs };
+      assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs, locked: false };
     });
 
-    const allWithPrefs = members.filter((m) => getAiPlayerPrefs(m).length > 0);
+    const allWithPrefs = members.filter(
+      (m) => getAiPlayerPrefs(m).length > 0 || Boolean(getAiPlayerLockedPos(m))
+    );
     const prefTotal = allWithPrefs.length;
     const prefMatched = allWithPrefs.filter((m) => assignedMap[m.id]?.matched).length;
     return { assignedMap, prefTotal, prefMatched };
@@ -4219,10 +4250,74 @@ export default function App() {
     }
     const nextResult = buildAiResultFromTeams(nextA, nextB);
     setAiResult(nextResult);
+    setSwapPosTarget(null);
     showToast(
       `${movedPlayer.name} → ${fromTeam === 'A' ? 'B팀' : 'A팀'} 이동 (A ${nextResult.probA}% : B ${nextResult.probB}%)`,
       'emerald'
     );
+  };
+
+  // Manual position swap between two players on the same AI result team
+  const handleSwapAiPositions = (teamKey, playerId) => {
+    if (!aiResult) return;
+    if (!swapPosTarget || swapPosTarget.teamKey !== teamKey) {
+      setSwapPosTarget({ teamKey, playerId });
+      return;
+    }
+    if (swapPosTarget.playerId === playerId) {
+      setSwapPosTarget(null);
+      return;
+    }
+    const id1 = swapPosTarget.playerId;
+    const id2 = playerId;
+    const teamField = teamKey === 'A' ? 'teamA' : 'teamB';
+    const teamObj = aiResult[teamField];
+    const p1 = teamObj.members.find((m) => m.id === id1);
+    const p2 = teamObj.members.find((m) => m.id === id2);
+    if (!p1 || !p2) {
+      setSwapPosTarget(null);
+      return;
+    }
+    const info1 = teamObj.assignedMap?.[id1] || { pos: p1.position, matched: false, hasPrefs: false };
+    const info2 = teamObj.assignedMap?.[id2] || { pos: p2.position, matched: false, hasPrefs: false };
+    const pos1 = info1.pos;
+    const pos2 = info2.pos;
+
+    const checkMatch = (player, newPos) => {
+      const prefs = getAiPlayerPrefs(player);
+      const locked = getAiPlayerLockedPos(player);
+      const hasPrefs = prefs.length > 0 || Boolean(locked);
+      const matched = hasPrefs && (locked === newPos || prefs.includes(newPos));
+      return { pos: newPos, matched, hasPrefs, locked: locked === newPos };
+    };
+
+    const nextAssignedMap = {
+      ...teamObj.assignedMap,
+      [id1]: checkMatch(p1, pos2),
+      [id2]: checkMatch(p2, pos1),
+    };
+    const allWithPrefs = teamObj.members.filter(
+      (m) => getAiPlayerPrefs(m).length > 0 || Boolean(getAiPlayerLockedPos(m))
+    );
+    const prefMatched = allWithPrefs.filter((m) => nextAssignedMap[m.id]?.matched).length;
+    const nextStarter = teamObj.members.find((m) => nextAssignedMap[m.id]?.pos === 'P') || null;
+
+    setAiResult((prev) =>
+      prev
+        ? {
+            ...prev,
+            [teamField]: {
+              ...prev[teamField],
+              assignedMap: nextAssignedMap,
+              prefTotal: allWithPrefs.length,
+              prefMatched,
+              starter: nextStarter,
+            },
+          }
+        : prev
+    );
+    setSwapPosTarget(null);
+    showToast(`${p1.name}(${pos2}) ↔ ${p2.name}(${pos1}) 보직 맞교환 완료`, 'emerald');
   };
 
   // Tab 3: AI Team Generator
@@ -4269,14 +4364,27 @@ export default function App() {
         const { prefTotal, prefMatched } = assignPositionsForTeam(nextTeam);
         const unmatchedPenalty = (prefTotal - prefMatched) * 28;
 
+        // Locked position separation: if 2 players lock the same field/battery position, strongly split them across A and B
+        let lockedConflictPenalty = 0;
+        members.forEach((m) => {
+          const lp = getAiPlayerLockedPos(m);
+          if (lp && lp !== 'DH') {
+            const targetHasSameLock = targetTeam.some((x) => getAiPlayerLockedPos(x) === lp);
+            const otherHasSameLock = otherTeam.some((x) => getAiPlayerLockedPos(x) === lp);
+            if (targetHasSameLock && !otherHasSameLock) {
+              lockedConflictPenalty += 140;
+            }
+          }
+        });
+
         // Battery coverage: strongly spread starter ('선발') and catcher ('포수') candidates across both teams
         const hasStarter = nextTeam.some((m) => canStartPitch(m));
-        const hasC = nextTeam.some((m) => getPrefs(m).includes('C'));
+        const hasC = nextTeam.some((m) => getPrefs(m).includes('C') || getAiPlayerLockedPos(m) === 'C');
         const unitWantsStarter = members.some((m) => canStartPitch(m));
-        const unitWantsC = members.some((m) => getPrefs(m).includes('C'));
+        const unitWantsC = members.some((m) => getPrefs(m).includes('C') || getAiPlayerLockedPos(m) === 'C');
         const targetAlreadyHasStarter = targetTeam.some((m) => canStartPitch(m));
-        const targetAlreadyHasC = targetTeam.some((m) => getPrefs(m).includes('C'));
-        let batteryPenalty = 0;
+        const targetAlreadyHasC = targetTeam.some((m) => getPrefs(m).includes('C') || getAiPlayerLockedPos(m) === 'C');
+        let batteryPenalty = lockedConflictPenalty;
         if (unitWantsStarter && targetAlreadyHasStarter && !otherTeam.some((m) => canStartPitch(m))) {
           batteryPenalty += 95;
         }
@@ -4320,10 +4428,15 @@ export default function App() {
           .sort((a, b) => b.power - a.power)
           .forEach((u) => assignUnit(u.members));
 
-        // Prioritize starter/catcher preference candidates, then bullpen-eligible, then fielders
+        // Prioritize locked-position players & starter/catcher candidates first, then bullpen-eligible, then fielders
         const batteryPref = ungrouped
-          .filter((p) => canStartPitch(p) || getPrefs(p).includes('C'))
-          .sort((a, b) => getPower(b) - getPower(a));
+          .filter((p) => Boolean(getAiPlayerLockedPos(p)) || canStartPitch(p) || getPrefs(p).includes('C'))
+          .sort((a, b) => {
+            const al = getAiPlayerLockedPos(a) ? 0 : 1;
+            const bl = getAiPlayerLockedPos(b) ? 0 : 1;
+            if (al !== bl) return al - bl;
+            return getPower(b) - getPower(a);
+          });
         const batteryIds = new Set(batteryPref.map((p) => p.id));
         const pitchers = ungrouped
           .filter((p) => !batteryIds.has(p.id) && p.pitcherEligible)
@@ -4366,6 +4479,7 @@ export default function App() {
       }
 
       setAiResult(buildAiResultFromTeams(teamA, teamB));
+      setSwapPosTarget(null);
       setIsShuffling(false);
       showToast('AI 팀 밸런싱 배정이 완료되었습니다!', 'emerald');
     }, 400);
@@ -6492,7 +6606,10 @@ export default function App() {
                         setAiPoolPlayerIds([]);
                         setSelectedAttendees([]);
                         setPreferredPositionsMap({});
+                        setLockedPositionMap({});
                         setOpenPrefPosPlayerId(null);
+                        setPrefLockMode(false);
+                        setSwapPosTarget(null);
                         setFriendGroups([]);
                         setDraftGroupMemberIds([]);
                         setIsCreatingGroup(false);
@@ -6549,6 +6666,7 @@ export default function App() {
                       .map((p) => {
                         const checked = selectedAttendees.includes(p.id);
                         const prefs = preferredPositionsMap[p.id] || [];
+                        const lockedPos = lockedPositionMap[p.id] || null;
                         const isPrefOpen = openPrefPosPlayerId === p.id;
                         return (
                           <div
@@ -6588,9 +6706,16 @@ export default function App() {
                                   <div className="text-[10px] text-slate-400 truncate">
                                     {p.position} · 티어 {p.tier} · OPS {formatOps(p.batterStats.ops)}
                                   </div>
-                                  {prefs.length > 0 && (
-                                    <div className="text-[10px] text-sky-300 font-bold truncate mt-0.5">
-                                      희망: {prefs.join(' · ')}
+                                  {(lockedPos || prefs.length > 0) && (
+                                    <div className="text-[10px] font-bold truncate mt-0.5 flex items-center gap-1.5 flex-wrap">
+                                      {lockedPos && (
+                                        <span className="text-amber-300">🔒 고정: {lockedPos}</span>
+                                      )}
+                                      {prefs.filter((c) => c !== lockedPos).length > 0 && (
+                                        <span className="text-sky-300">
+                                          희망: {prefs.filter((c) => c !== lockedPos).join(' · ')}
+                                        </span>
+                                      )}
                                     </div>
                                   )}
                                 </div>
@@ -6617,18 +6742,25 @@ export default function App() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    setOpenPrefPosPlayerId((prev) => (prev === p.id ? null : p.id))
-                                  }
+                                  onClick={() => {
+                                    setPrefLockMode(false);
+                                    setOpenPrefPosPlayerId((prev) => (prev === p.id ? null : p.id));
+                                  }}
                                   className={`px-1.5 py-1 rounded-lg text-[10px] font-bold border shrink-0 transition ${
                                     isPrefOpen
                                       ? 'bg-sky-500 text-slate-950 border-sky-400'
+                                      : lockedPos
+                                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
                                       : prefs.length > 0
                                       ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
                                       : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
                                   }`}
                                 >
-                                  {prefs.length > 0 ? `희망(${prefs.length})` : '희망 보직'}
+                                  {lockedPos
+                                    ? `🔒${lockedPos}${prefs.length > 1 ? `+${prefs.length - 1}` : ''}`
+                                    : prefs.length > 0
+                                    ? `희망(${prefs.length})`
+                                    : '희망 보직'}
                                 </button>
                                 <button
                                   type="button"
@@ -6636,6 +6768,11 @@ export default function App() {
                                     setAiPoolPlayerIds((prev) => prev.filter((id) => id !== p.id));
                                     setSelectedAttendees((prev) => prev.filter((id) => id !== p.id));
                                     setPreferredPositionsMap((prev) => {
+                                      const next = { ...prev };
+                                      delete next[p.id];
+                                      return next;
+                                    });
+                                    setLockedPositionMap((prev) => {
                                       const next = { ...prev };
                                       delete next[p.id];
                                       return next;
@@ -6658,97 +6795,140 @@ export default function App() {
                               </div>
                             </div>
 
-                            {isPrefOpen && (
-                              <div className="px-2.5 pb-2.5 pt-1.5 border-t border-slate-800/80 space-y-2">
-                                <div className="flex items-center justify-between text-[10px]">
-                                  <span className="text-slate-400 font-bold">
-                                    희망 수비 보직 (복수 선택 가능)
-                                  </span>
-                                  <div className="flex items-center gap-2">
-                                    {prefs.length > 0 && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setPreferredPositionsMap((prev) => {
-                                            const next = { ...prev };
-                                            delete next[p.id];
-                                            return next;
-                                          })
-                                        }
-                                        className="text-rose-400 hover:text-rose-300 font-bold"
-                                      >
-                                        초기화
-                                      </button>
-                                    )}
+                            {isPrefOpen && (() => {
+                              const handleTapPos = (code) => {
+                                if (prefLockMode) {
+                                  const isCurrentlyLocked = lockedPos === code;
+                                  setLockedPositionMap((prev) => {
+                                    const next = { ...prev };
+                                    if (isCurrentlyLocked) delete next[p.id];
+                                    else next[p.id] = code;
+                                    return next;
+                                  });
+                                  if (!isCurrentlyLocked) {
+                                    setPreferredPositionsMap((prev) => {
+                                      const cur = prev[p.id] || [];
+                                      return cur.includes(code) ? prev : { ...prev, [p.id]: [...cur, code] };
+                                    });
+                                  }
+                                  return;
+                                }
+                                const alreadyIn = prefs.includes(code);
+                                setPreferredPositionsMap((prev) => {
+                                  const cur = prev[p.id] || [];
+                                  const nextList = alreadyIn
+                                    ? cur.filter((c) => c !== code)
+                                    : [...cur, code];
+                                  return { ...prev, [p.id]: nextList };
+                                });
+                                if (alreadyIn && lockedPos === code) {
+                                  setLockedPositionMap((prev) => {
+                                    const next = { ...prev };
+                                    delete next[p.id];
+                                    return next;
+                                  });
+                                }
+                              };
+
+                              return (
+                                <div className="px-2.5 pb-2.5 pt-1.5 border-t border-slate-800/80 space-y-2">
+                                  <div className="flex items-center justify-between gap-1 text-[10px]">
                                     <button
                                       type="button"
-                                      onClick={() => setOpenPrefPosPlayerId(null)}
-                                      className="text-emerald-400 hover:text-emerald-300 font-bold"
+                                      onClick={() => setPrefLockMode((v) => !v)}
+                                      className={`px-2 py-0.5 rounded-md border font-extrabold flex items-center gap-1 transition ${
+                                        prefLockMode
+                                          ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                          : 'bg-slate-900 text-amber-300 border-amber-500/40 hover:bg-amber-500/15'
+                                      }`}
                                     >
-                                      완료
+                                      <Lock className="w-2.5 h-2.5" />
+                                      {prefLockMode ? '고정 모드 ON (보직 클릭)' : '필수 고정 지정'}
                                     </button>
+                                    <div className="flex items-center gap-2">
+                                      {(prefs.length > 0 || lockedPos) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setPreferredPositionsMap((prev) => {
+                                              const next = { ...prev };
+                                              delete next[p.id];
+                                              return next;
+                                            });
+                                            setLockedPositionMap((prev) => {
+                                              const next = { ...prev };
+                                              delete next[p.id];
+                                              return next;
+                                            });
+                                          }}
+                                          className="text-rose-400 hover:text-rose-300 font-bold"
+                                        >
+                                          초기화
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setPrefLockMode(false);
+                                          setOpenPrefPosPlayerId(null);
+                                        }}
+                                        className="text-emerald-400 hover:text-emerald-300 font-bold"
+                                      >
+                                        완료
+                                      </button>
+                                    </div>
                                   </div>
-                                </div>
-                                <div className="grid grid-cols-3 gap-1.5">
-                                  <div className="grid grid-cols-2 gap-1">
-                                    {[
-                                      { code: 'P', label: '선발', title: '선발 투수 (P)' },
-                                      { code: 'DH', label: '지타', title: '지명타자 (DH)' },
-                                    ].map((halfObj) => {
-                                      const active = prefs.includes(halfObj.code);
+                                  <div className="grid grid-cols-3 gap-1.5">
+                                    <div className="grid grid-cols-2 gap-1">
+                                      {[
+                                        { code: 'P', label: '선발', title: '선발 투수 (P)' },
+                                        { code: 'DH', label: '지타', title: '지명타자 (DH)' },
+                                      ].map((halfObj) => {
+                                        const isLocked = lockedPos === halfObj.code;
+                                        const active = prefs.includes(halfObj.code);
+                                        return (
+                                          <button
+                                            key={halfObj.code}
+                                            type="button"
+                                            title={halfObj.title}
+                                            onClick={() => handleTapPos(halfObj.code)}
+                                            className={`py-1.5 px-1 rounded-lg text-[10px] font-extrabold border transition whitespace-nowrap ${
+                                              isLocked
+                                                ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-sm'
+                                                : active
+                                                ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
+                                                : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                                            }`}
+                                          >
+                                            {isLocked ? `🔒${halfObj.label}` : halfObj.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                    {PREFERRED_DEFENSE_POSITIONS.filter((posObj) => posObj.code !== 'P').map((posObj) => {
+                                      const isLocked = lockedPos === posObj.code;
+                                      const active = prefs.includes(posObj.code);
                                       return (
                                         <button
-                                          key={halfObj.code}
+                                          key={posObj.code}
                                           type="button"
-                                          title={halfObj.title}
-                                          onClick={() =>
-                                            setPreferredPositionsMap((prev) => {
-                                              const cur = prev[p.id] || [];
-                                              const nextList = cur.includes(halfObj.code)
-                                                ? cur.filter((c) => c !== halfObj.code)
-                                                : [...cur, halfObj.code];
-                                              return { ...prev, [p.id]: nextList };
-                                            })
-                                          }
-                                          className={`py-1.5 px-1 rounded-lg text-[10px] font-extrabold border transition whitespace-nowrap ${
-                                            active
+                                          onClick={() => handleTapPos(posObj.code)}
+                                          className={`py-1.5 px-1.5 rounded-lg text-[10px] font-extrabold border transition ${
+                                            isLocked
+                                              ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-sm'
+                                              : active
                                               ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
                                               : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
                                           }`}
                                         >
-                                          {halfObj.label}
+                                          {isLocked ? `🔒 ${posObj.label}` : posObj.label}
                                         </button>
                                       );
                                     })}
                                   </div>
-                                  {PREFERRED_DEFENSE_POSITIONS.filter((posObj) => posObj.code !== 'P').map((posObj) => {
-                                    const active = prefs.includes(posObj.code);
-                                    return (
-                                      <button
-                                        key={posObj.code}
-                                        type="button"
-                                        onClick={() =>
-                                          setPreferredPositionsMap((prev) => {
-                                            const cur = prev[p.id] || [];
-                                            const nextList = cur.includes(posObj.code)
-                                              ? cur.filter((c) => c !== posObj.code)
-                                              : [...cur, posObj.code];
-                                            return { ...prev, [p.id]: nextList };
-                                          })
-                                        }
-                                        className={`py-1.5 px-1.5 rounded-lg text-[10px] font-extrabold border transition ${
-                                          active
-                                            ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
-                                            : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
-                                        }`}
-                                      >
-                                        {posObj.label}
-                                      </button>
-                                    );
-                                  })}
                                 </div>
-                              </div>
-                            )}
+                              );
+                            })()}
                           </div>
                         );
                       })}
@@ -6943,8 +7123,22 @@ export default function App() {
                       />
                     </div>
                     <div className="text-[10px] text-slate-400 text-center">
-                      선수를 누르면 반대 팀으로 이동하며 승률·보직이 실시간 변경됩니다
+                      이름 터치: 반대 팀 이동 · 포지션 배지 터치: 같은 팀 수비 맞교환
                     </div>
+                    {swapPosTarget && (
+                      <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-sky-500/15 border border-sky-400/40 text-[10px] text-sky-200 font-bold">
+                        <span>
+                          {swapPosTarget.teamKey}팀 보직 맞교환 중 — 바꿀 선수의 포지션 배지를 누르세요
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSwapPosTarget(null)}
+                          className="text-slate-300 hover:text-white ml-2 shrink-0"
+                        >
+                          취소
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {/* Side-by-Side Team Cards */}
@@ -6989,33 +7183,53 @@ export default function App() {
                           {data.members.map((m, idx) => {
                             const info = data.assignedMap?.[m.id];
                             const dispPos = info?.pos || m.position;
+                            const isSwapSelected =
+                              swapPosTarget?.teamKey === teamKey && swapPosTarget?.playerId === m.id;
                             return (
-                              <button
+                              <div
                                 key={m.id}
-                                type="button"
-                                onClick={() => handleMoveAiPlayer(m.id, teamKey)}
-                                title={`${teamKey === 'A' ? 'B팀' : 'A팀'}으로 이동`}
-                                className="w-full flex items-center justify-between text-[11px] px-1.5 py-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-800/80 border border-transparent hover:border-slate-700 gap-1 transition active:scale-[0.98] text-left"
+                                className="w-full flex items-center justify-between text-[11px] px-1.5 py-1 rounded-lg bg-slate-950/60 border border-transparent hover:border-slate-700 gap-1 transition"
                               >
-                                <span className="truncate text-slate-200">
-                                  <span className="text-slate-500 mr-1">{idx + 1}.</span>
-                                  {m.name}
-                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleMoveAiPlayer(m.id, teamKey)}
+                                  title={`${teamKey === 'A' ? 'B팀' : 'A팀'}으로 이동`}
+                                  className="flex items-center gap-1 min-w-0 flex-1 text-left py-0.5 hover:text-emerald-300 transition active:scale-[0.98]"
+                                >
+                                  <span className="truncate text-slate-200">
+                                    <span className="text-slate-500 mr-1">{idx + 1}.</span>
+                                    {m.name}
+                                  </span>
+                                </button>
                                 <span className="flex items-center gap-1 shrink-0">
-                                  <span
-                                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                                      info?.hasPrefs && info?.matched
-                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSwapAiPositions(teamKey, m.id)}
+                                    title="포지션 맞교환"
+                                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded transition ${
+                                      isSwapSelected
+                                        ? 'bg-sky-400 text-slate-950 ring-2 ring-sky-300'
+                                        : info?.locked
+                                        ? 'bg-amber-400/25 text-amber-300 border border-amber-400/50'
+                                        : info?.hasPrefs && info?.matched
+                                        ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
                                         : info?.hasPrefs && !info?.matched
-                                        ? 'bg-amber-500/20 text-amber-300'
-                                        : 'text-slate-400'
+                                        ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                                        : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
                                     }`}
                                   >
-                                    {dispPos}
-                                  </span>
-                                  <ArrowLeftRight className="w-3 h-3 text-slate-500" />
+                                    {info?.locked ? `🔒${dispPos}` : dispPos}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMoveAiPlayer(m.id, teamKey)}
+                                    title={`${teamKey === 'A' ? 'B팀' : 'A팀'}으로 이동`}
+                                    className="p-0.5 text-slate-500 hover:text-emerald-400 transition"
+                                  >
+                                    <ArrowLeftRight className="w-3 h-3" />
+                                  </button>
                                 </span>
-                              </button>
+                              </div>
                             );
                           })}
                         </div>
