@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.15';
+const APP_VERSION = 'Beta 1.9.16';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -4109,16 +4109,32 @@ export default function App() {
     const usedSlots = new Set();
     const assignedMap = {};
 
-    // 1) Players with preferred positions: most-constrained (fewest choices) first, battery P/C prioritized
+    // 0) Lock Starting Pitcher ('P') FIRST among players who selected '선발' in 희망 보직
+    // This guarantees the team's starter is always assigned 'P' (never simultaneously SS/2B/etc.)
+    const starterPool = members
+      .filter((m) => canAiPlayerStartPitch(m))
+      .sort((a, b) => {
+        const pa = getAiPlayerPrefs(a).length;
+        const pb = getAiPlayerPrefs(b).length;
+        if (pa !== pb) return pa - pb; // Prefer player who ONLY picked '선발'
+        return getAiPlayerPower(b) - getAiPlayerPower(a);
+      });
+    if (starterPool.length > 0) {
+      const chosenStarter = starterPool[0];
+      usedSlots.add('P');
+      assignedMap[chosenStarter.id] = { pos: 'P', matched: true, hasPrefs: true };
+    }
+
+    // 1) Remaining players with preferred positions: most-constrained (fewest choices) first, catcher prioritized
     const withPrefs = members
-      .filter((m) => getAiPlayerPrefs(m).length > 0)
+      .filter((m) => getAiPlayerPrefs(m).length > 0 && !assignedMap[m.id])
       .sort((a, b) => {
         const pa = getAiPlayerPrefs(a);
         const pb = getAiPlayerPrefs(b);
         if (pa.length !== pb.length) return pa.length - pb.length;
-        const aBattery = pa.includes('P') || pa.includes('C') ? 0 : 1;
-        const bBattery = pb.includes('P') || pb.includes('C') ? 0 : 1;
-        if (aBattery !== bBattery) return aBattery - bBattery;
+        const aCatcher = pa.includes('C') ? 0 : 1;
+        const bCatcher = pb.includes('C') ? 0 : 1;
+        if (aCatcher !== bCatcher) return aCatcher - bCatcher;
         return getAiPlayerPower(b) - getAiPlayerPower(a);
       });
 
@@ -4126,7 +4142,7 @@ export default function App() {
     withPrefs.forEach((m) => {
       const prefs = getAiPlayerPrefs(m);
       const openPref =
-        prefs.find((pos) => defenseSlots.includes(pos) && !usedSlots.has(pos)) ||
+        prefs.find((pos) => fielderSlots.includes(pos) && !usedSlots.has(pos)) ||
         (prefs.includes('DH') ? 'DH' : null);
       if (openPref) {
         if (openPref !== 'DH') usedSlots.add(openPref);
@@ -4136,28 +4152,25 @@ export default function App() {
       }
     });
 
-    // 2) Remaining players (no prefs or all prefs already taken)
-    // NEVER assign 'P' unless the player explicitly selected '선발' (canAiPlayerStartPitch)
-    const noPrefs = members.filter((m) => getAiPlayerPrefs(m).length === 0);
+    // 2) Remaining players (no prefs or all prefs already taken) — field positions only (P is already locked or unavailable)
+    const noPrefs = members.filter((m) => getAiPlayerPrefs(m).length === 0 && !assignedMap[m.id]);
     const remaining = [...noPrefs, ...unmatchedPrefMembers];
 
     remaining.forEach((m) => {
       const hasPrefs = getAiPlayerPrefs(m).length > 0;
-      const allowedSlots = canAiPlayerStartPitch(m) ? defenseSlots : fielderSlots;
       let chosen = null;
-      if (canAiPlayerStartPitch(m) && !usedSlots.has('P')) {
-        chosen = 'P';
-      } else if (m.position && allowedSlots.includes(m.position) && !usedSlots.has(m.position)) {
+      if (m.position && fielderSlots.includes(m.position) && !usedSlots.has(m.position)) {
         chosen = m.position;
       } else {
-        chosen = allowedSlots.find((s) => !usedSlots.has(s)) || 'DH';
+        chosen = fielderSlots.find((s) => !usedSlots.has(s)) || 'DH';
       }
       if (chosen !== 'DH') usedSlots.add(chosen);
       assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs };
     });
 
-    const prefTotal = withPrefs.length;
-    const prefMatched = withPrefs.filter((m) => assignedMap[m.id]?.matched).length;
+    const allWithPrefs = members.filter((m) => getAiPlayerPrefs(m).length > 0);
+    const prefTotal = allWithPrefs.length;
+    const prefMatched = allWithPrefs.filter((m) => assignedMap[m.id]?.matched).length;
     return { assignedMap, prefTotal, prefMatched };
   };
 
@@ -4166,11 +4179,8 @@ export default function App() {
       const { assignedMap, prefTotal, prefMatched } = assignPositionsForAiTeam(members);
       const avgOps =
         members.length > 0 ? members.reduce((s, m) => s + m.batterStats.ops, 0) / members.length : 0;
-      const assignedStarter = members.find(
-        (m) => assignedMap[m.id]?.pos === 'P' && canAiPlayerStartPitch(m)
-      );
-      const starterCandidates = members.filter((m) => canAiPlayerStartPitch(m));
-      const starter = assignedStarter || starterCandidates[0] || null;
+      // Starter is strictly the exact player assigned 'P' in the lineup
+      const starter = members.find((m) => assignedMap[m.id]?.pos === 'P') || null;
       const pitchers = members.filter((m) => canAiPlayerStartPitch(m) || m.pitcherEligible);
       const validEras = pitchers
         .filter((m) => m.pitcherRaw.pitchingOuts > 0 && Number.isFinite(m.pitcherStats.era))
