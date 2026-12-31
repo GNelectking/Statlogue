@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.17';
+const APP_VERSION = 'Beta 1.9.19';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -1437,6 +1437,9 @@ export default function App() {
   const [lockedPositionMap, setLockedPositionMap] = useState({}); // { [playerId]: 'P' | 'C' | ... | 'DH' }
   const [prefLockMode, setPrefLockMode] = useState(false);
   const [swapPosTarget, setSwapPosTarget] = useState(null); // { teamKey: 'A' | 'B', playerId: string } | null
+  const [showAiShareModal, setShowAiShareModal] = useState(false);
+  const [aiShareTab, setAiShareTab] = useState('matchup'); // 'matchup' | 'fieldA' | 'fieldB'
+  const [aiSharePreviews, setAiSharePreviews] = useState({ matchup: '', fieldA: '', fieldB: '' });
   const [aiMode, setAiMode] = useState('balanced'); // 'balanced' | 'weighted'
   const [isShuffling, setIsShuffling] = useState(false);
   const [aiResult, setAiResult] = useState(null);
@@ -4320,6 +4323,487 @@ export default function App() {
     showToast(`${p1.name}(${pos2}) ↔ ${p2.name}(${pos1}) 보직 맞교환 완료`, 'emerald');
   };
 
+  // Tab 3: Canvas Image Generators for Lineup Share (Matchup Card + Field Defense Graphics)
+  const drawRoundedRectPath = (ctx, x, y, w, h, r) => {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+  };
+
+  const truncateCanvasText = (ctx, text, maxWidth) => {
+    const str = String(text || '');
+    if (ctx.measureText(str).width <= maxWidth) return str;
+    let out = str;
+    while (out.length > 1 && ctx.measureText(out + '…').width > maxWidth) {
+      out = out.slice(0, -1);
+    }
+    return out + '…';
+  };
+
+  const generateAiMatchupDataUrl = (result) => {
+    if (!result || typeof document === 'undefined') return '';
+    const maxMembers = Math.max(result.teamA.members.length, result.teamB.members.length, 9);
+    const W = 1080;
+    const rowH = 68;
+    const H = Math.max(1220, 480 + maxMembers * rowH + 90);
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    const fontSans = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif';
+
+    // Background
+    ctx.fillStyle = '#090f14';
+    ctx.fillRect(0, 0, W, H);
+
+    // Header
+    ctx.fillStyle = '#34d399';
+    ctx.font = `900 34px ${fontSans}`;
+    ctx.fillText('스탯로그 · AI 팀 라인업', 52, 74);
+
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `700 24px ${fontSans}`;
+    ctx.textAlign = 'right';
+    ctx.fillText(todayStr, W - 52, 72);
+    ctx.textAlign = 'left';
+
+    // Win Probability Card
+    drawRoundedRectPath(ctx, 48, 104, W - 96, 134, 28);
+    ctx.fillStyle = '#111920';
+    ctx.fill();
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = '#34d399';
+    ctx.font = `900 30px ${fontSans}`;
+    ctx.fillText(`A팀 ${result.probA}%`, 80, 154);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `700 24px ${fontSans}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('예상 승률 밸런스', W / 2, 154);
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = `900 30px ${fontSans}`;
+    ctx.textAlign = 'right';
+    ctx.fillText(`B팀 ${result.probB}%`, W - 80, 154);
+    ctx.textAlign = 'left';
+
+    // Bar
+    const barX = 80;
+    const barY = 178;
+    const barW = W - 160;
+    const barH = 26;
+    drawRoundedRectPath(ctx, barX, barY, barW, barH, 13);
+    ctx.fillStyle = '#1e293b';
+    ctx.fill();
+
+    ctx.save();
+    drawRoundedRectPath(ctx, barX, barY, barW, barH, 13);
+    ctx.clip();
+    const wA = Math.max(0, Math.min(barW, (barW * result.probA) / 100));
+    ctx.fillStyle = '#10b981';
+    ctx.fillRect(barX, barY, wA, barH);
+    ctx.fillStyle = '#0ea5e9';
+    ctx.fillRect(barX + wA, barY, barW - wA, barH);
+    ctx.restore();
+
+    // Two Team Columns
+    const colW = (W - 96 - 28) / 2;
+    const colY = 264;
+    const colH = H - colY - 52;
+    const teams = [
+      { label: 'A팀', data: result.teamA, x: 48, accent: '#34d399', border: 'rgba(16,185,129,0.45)' },
+      { label: 'B팀', data: result.teamB, x: 48 + colW + 28, accent: '#38bdf8', border: 'rgba(14,165,233,0.45)' },
+    ];
+
+    teams.forEach(({ label, data, x, accent, border }) => {
+      drawRoundedRectPath(ctx, x, colY, colW, colH, 28);
+      ctx.fillStyle = '#111920';
+      ctx.fill();
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Team Title & Count
+      ctx.fillStyle = accent;
+      ctx.font = `900 34px ${fontSans}`;
+      ctx.fillText(label, x + 28, colY + 50);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `700 24px ${fontSans}`;
+      ctx.textAlign = 'right';
+      ctx.fillText(`${data.members.length}명`, x + colW - 28, colY + 48);
+      ctx.textAlign = 'left';
+
+      // Summary Box
+      drawRoundedRectPath(ctx, x + 22, colY + 70, colW - 44, 134, 18);
+      ctx.fillStyle = '#090f14';
+      ctx.fill();
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = data.starter ? '#fcd34d' : '#fb7185';
+      ctx.font = `800 24px ${fontSans}`;
+      ctx.fillText(
+        `선발: ${data.starter ? truncateCanvasText(ctx, data.starter.name, colW - 140) : '선발 없음'}`,
+        x + 40,
+        colY + 106
+      );
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = `700 21px ${fontSans}`;
+      ctx.fillText(`평균 OPS ${formatOps(data.avgOps)}  ·  ERA ${formatDec2(data.avgEra)}`, x + 40, colY + 142);
+
+      if (data.prefTotal > 0) {
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = `800 21px ${fontSans}`;
+        ctx.fillText(`희망 보직 반영 ${data.prefMatched}/${data.prefTotal}명`, x + 40, colY + 178);
+      }
+
+      // Member Rows
+      data.members.forEach((m, idx) => {
+        const ry = colY + 224 + idx * rowH;
+        drawRoundedRectPath(ctx, x + 22, ry, colW - 44, 56, 14);
+        ctx.fillStyle = '#0c131a';
+        ctx.fill();
+
+        ctx.fillStyle = '#64748b';
+        ctx.font = `800 22px ${fontSans}`;
+        ctx.fillText(`${idx + 1}.`, x + 38, ry + 36);
+
+        ctx.fillStyle = '#f1f5f9';
+        ctx.font = `800 25px ${fontSans}`;
+        const nameText = truncateCanvasText(ctx, m.name, colW - 210);
+        ctx.fillText(nameText, x + 82, ry + 37);
+
+        const info = data.assignedMap?.[m.id];
+        const dispPos = info?.pos || m.position;
+        const badgeText = info?.locked ? `🔒${dispPos}` : dispPos;
+        const badgeW = info?.locked ? 92 : 70;
+        const bx = x + colW - 22 - badgeW - 12;
+        drawRoundedRectPath(ctx, bx, ry + 10, badgeW, 36, 10);
+        if (info?.locked) {
+          ctx.fillStyle = 'rgba(251,191,36,0.22)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(251,191,36,0.7)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = '#fcd34d';
+        } else if (info?.hasPrefs && info?.matched) {
+          ctx.fillStyle = 'rgba(16,185,129,0.22)';
+          ctx.fill();
+          ctx.fillStyle = '#6ee7b7';
+        } else if (info?.hasPrefs && !info?.matched) {
+          ctx.fillStyle = 'rgba(245,158,11,0.22)';
+          ctx.fill();
+          ctx.fillStyle = '#fcd34d';
+        } else {
+          ctx.fillStyle = '#1e293b';
+          ctx.fill();
+          ctx.fillStyle = '#cbd5e1';
+        }
+        ctx.font = `900 21px ${fontSans}`;
+        ctx.textAlign = 'center';
+        ctx.fillText(badgeText, bx + badgeW / 2, ry + 35);
+        ctx.textAlign = 'left';
+      });
+    });
+
+    return canvas.toDataURL('image/png');
+  };
+
+  const generateFieldLineupDataUrl = (teamLabel, teamData, accentColor = '#6ee7b7') => {
+    if (!teamData || typeof document === 'undefined') return '';
+    const W = 1080;
+    const H = 1440;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    const fontSans = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif';
+
+    // 1) Outfield Grass Base + subtle mowed stripes
+    ctx.fillStyle = '#13732a';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(255,255,255,0.035)';
+    for (let sx = 0; sx < W; sx += 120) {
+      ctx.fillRect(sx, 110, 60, H - 110);
+    }
+
+    // 2) Top Header Bar
+    ctx.fillStyle = '#0e1613';
+    ctx.fillRect(0, 0, W, 114);
+    ctx.fillStyle = accentColor;
+    ctx.font = `900 34px ${fontSans}`;
+    ctx.fillText(`${teamLabel} 수비 라인업`, 48, 70);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = `700 24px ${fontSans}`;
+    ctx.textAlign = 'right';
+    const starterTxt = teamData.starter ? `선발: ${teamData.starter.name}` : '선발 없음';
+    ctx.fillText(`${starterTxt} · ${teamData.members.length}명`, W - 48, 69);
+    ctx.textAlign = 'left';
+
+    // 3) Baseball Diamond Geometry (modeled cleanly after broadcast lineup field)
+    const topY = 435;    // 2nd base
+    const midY = 790;    // 1st / 3rd base horizontal line
+    const homeY = 1145;  // Home plate
+    const cx = W / 2;    // 540
+    const dx = 465;      // half-width of diamond
+
+    // Foul lines extending outward past 1B and 3B
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(cx, homeY);
+    ctx.lineTo(cx - dx - 90, midY - 68);
+    ctx.moveTo(cx, homeY);
+    ctx.lineTo(cx + dx + 90, midY - 68);
+    ctx.stroke();
+
+    // Clay Infield Diamond
+    ctx.beginPath();
+    ctx.moveTo(cx, topY);
+    ctx.lineTo(cx + dx, midY);
+    ctx.lineTo(cx, homeY);
+    ctx.lineTo(cx - dx, midY);
+    ctx.closePath();
+    const dirtGrad = ctx.createRadialGradient(cx, midY, 40, cx, midY, 520);
+    dirtGrad.addColorStop(0, '#c8976e');
+    dirtGrad.addColorStop(1, '#b6835c');
+    ctx.fillStyle = dirtGrad;
+    ctx.fill();
+
+    // Crisp White Basepaths
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 6;
+    ctx.stroke();
+
+    // Pitcher's Mound subtle circle & rubber
+    ctx.beginPath();
+    ctx.arc(cx, midY + 12, 54, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(130, 82, 46, 0.22)';
+    ctx.fill();
+
+    // Bases (2B, 3B, 1B)
+    const drawBaseDiamond = (bx, by, size = 24) => {
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-size / 2, -size / 2, size, size);
+      ctx.restore();
+    };
+    drawBaseDiamond(cx, topY, 28);
+    drawBaseDiamond(cx - dx, midY, 28);
+    drawBaseDiamond(cx + dx, midY, 28);
+
+    // Home Plate & Batter's Boxes + Catcher's Box
+    ctx.strokeStyle = 'rgba(255,255,255,0.88)';
+    ctx.lineWidth = 4;
+    // Left batter's box
+    ctx.strokeRect(cx - 72, homeY - 22, 42, 68);
+    // Right batter's box
+    ctx.strokeRect(cx + 30, homeY - 22, 42, 68);
+    // Catcher's box
+    ctx.strokeRect(cx - 62, homeY + 54, 124, 54);
+    // Home plate pentagon
+    ctx.beginPath();
+    ctx.moveTo(cx - 18, homeY - 6);
+    ctx.lineTo(cx + 18, homeY - 6);
+    ctx.lineTo(cx + 18, homeY + 10);
+    ctx.lineTo(cx, homeY + 26);
+    ctx.lineTo(cx - 18, homeY + 10);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    // 4) Map Players to Defensive Coordinates
+    const slotCoords = {
+      CF: { x: 540, y: 255, label: 'CF' },
+      LF: { x: 195, y: 350, label: 'LF' },
+      RF: { x: 885, y: 350, label: 'RF' },
+      SS: { x: 345, y: 555, label: 'SS' },
+      '2B': { x: 735, y: 555, label: '2B' },
+      '3B': { x: 185, y: 775, label: '3B' },
+      '1B': { x: 895, y: 775, label: '1B' },
+      P: { x: 540, y: 805, label: 'P' },
+      C: { x: 540, y: 1255, label: 'C' },
+    };
+
+    const byPos = {};
+    const dhPlayers = [];
+    teamData.members.forEach((m) => {
+      const pos = teamData.assignedMap?.[m.id]?.pos || m.position || 'DH';
+      if (pos === 'DH' || !slotCoords[pos] || byPos[pos]) {
+        dhPlayers.push({ player: m, pos });
+      } else {
+        byPos[pos] = m;
+      }
+    });
+
+    const drawPlayerPill = (x, y, name, posLabel, isLocked = false) => {
+      const cardW = 248;
+      const cardH = 128;
+      const left = x - cardW / 2;
+      const top = y - cardH / 2;
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+      ctx.shadowBlur = 22;
+      ctx.shadowOffsetY = 10;
+      drawRoundedRectPath(ctx, left, top, cardW, cardH, 42);
+      ctx.fillStyle = '#18211c';
+      ctx.fill();
+      ctx.restore();
+
+      // Subtle rim
+      drawRoundedRectPath(ctx, left, top, cardW, cardH, 42);
+      ctx.strokeStyle = isLocked ? 'rgba(251,191,36,0.7)' : 'rgba(255,255,255,0.12)';
+      ctx.lineWidth = isLocked ? 3 : 2;
+      ctx.stroke();
+
+      // Top Glowing Accent Bar (like the reference image!)
+      drawRoundedRectPath(ctx, x - 34, top + 20, 68, 9, 4.5);
+      ctx.fillStyle = isLocked ? '#fcd34d' : accentColor;
+      ctx.fill();
+
+      // Player Name
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 31px ${fontSans}`;
+      ctx.textAlign = 'center';
+      const displayName = truncateCanvasText(ctx, name, cardW - 34);
+      ctx.fillText(displayName, x, top + 77);
+
+      // Small Position Label
+      ctx.fillStyle = isLocked ? '#fcd34d' : '#94a3b8';
+      ctx.font = `800 20px ${fontSans}`;
+      ctx.fillText(isLocked ? `🔒 ${posLabel}` : posLabel, x, top + 109);
+      ctx.textAlign = 'left';
+    };
+
+    Object.entries(slotCoords).forEach(([posKey, coord]) => {
+      const m = byPos[posKey];
+      if (m) {
+        const info = teamData.assignedMap?.[m.id];
+        drawPlayerPill(coord.x, coord.y, m.name, coord.label, Boolean(info?.locked));
+      }
+    });
+
+    // Place DH / extra players cleanly at bottom-right (1st DH) and bottom-left (2nd DH)
+    const dhCoords = [
+      { x: 885, y: 1255 },
+      { x: 195, y: 1255 },
+    ];
+    dhPlayers.slice(0, 2).forEach((entry, i) => {
+      const info = teamData.assignedMap?.[entry.player.id];
+      drawPlayerPill(
+        dhCoords[i].x,
+        dhCoords[i].y,
+        entry.player.name,
+        entry.pos === 'DH' ? '지타(DH)' : entry.pos,
+        Boolean(info?.locked)
+      );
+    });
+
+    if (dhPlayers.length > 2) {
+      const extraNames = dhPlayers
+        .slice(2)
+        .map((e) => e.player.name)
+        .join(' · ');
+      drawRoundedRectPath(ctx, 48, H - 72, W - 96, 48, 16);
+      ctx.fillStyle = 'rgba(14,22,19,0.88)';
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = `800 22px ${fontSans}`;
+      ctx.textAlign = 'center';
+      ctx.fillText(`추가 지타/대기: ${truncateCanvasText(ctx, extraNames, W - 260)}`, W / 2, H - 40);
+      ctx.textAlign = 'left';
+    }
+
+    // Subtle footer watermark
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.font = `700 18px ${fontSans}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('STATLOGUE · 스탯로그', W / 2, H - 18);
+    ctx.textAlign = 'left';
+
+    return canvas.toDataURL('image/png');
+  };
+
+  const openAiSharePreviewModal = () => {
+    if (!aiResult) return;
+    const matchup = generateAiMatchupDataUrl(aiResult);
+    const fieldA = generateFieldLineupDataUrl('A팀', aiResult.teamA, '#6ee7b7');
+    const fieldB = generateFieldLineupDataUrl('B팀', aiResult.teamB, '#38bdf8');
+    setAiSharePreviews({ matchup, fieldA, fieldB });
+    setAiShareTab('matchup');
+    setShowAiShareModal(true);
+  };
+
+  const dataUrlToPngFile = async (dataUrl, filename) => {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    return new File([blob], filename, { type: 'image/png' });
+  };
+
+  const triggerDownloadDataUrl = (dataUrl, filename) => {
+    if (!dataUrl) return;
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const handleShareAllAiImages = async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const entries = [
+      { url: aiSharePreviews.matchup, name: `스탯로그_라인업_${today}.png` },
+      { url: aiSharePreviews.fieldA, name: `스탯로그_A팀_수비표지_${today}.png` },
+      { url: aiSharePreviews.fieldB, name: `스탯로그_B팀_수비표지_${today}.png` },
+    ].filter((e) => Boolean(e.url));
+    if (entries.length === 0) return;
+
+    try {
+      const files = await Promise.all(entries.map((e) => dataUrlToPngFile(e.url, e.name)));
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.share &&
+        (!navigator.canShare || navigator.canShare({ files }))
+      ) {
+        await navigator.share({
+          title: '스탯로그 AI 팀 라인업 & 수비 표지',
+          text: `A팀(${aiResult?.probA ?? 50}%) vs B팀(${aiResult?.probB ?? 50}%) 라인업 및 수비 배치표`,
+          files,
+        });
+        showToast('라인업과 수비 표지 3장을 공유했습니다!', 'emerald');
+        return;
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+    }
+
+    // Fallback: download all 3 PNG files on desktop / unsupported browsers
+    entries.forEach((e, idx) => {
+      setTimeout(() => triggerDownloadDataUrl(e.url, e.name), idx * 220);
+    });
+    showToast('라인업 + A/B팀 수비 표지 3장을 PNG로 저장했습니다!', 'emerald');
+  };
+
   // Tab 3: AI Team Generator
   const handleGenerateAiTeams = () => {
     const pool = state.players.filter((p) => selectedAttendees.includes(p.id));
@@ -4412,32 +4896,70 @@ export default function App() {
 
         if (aFits && !bFits) {
           teamA.push(...members);
-        } else if (bFits && !aFits) {
-          teamB.push(...members);
-        } else {
-          const scoreA = scoreTeamWithUnit(teamA, teamB, members);
-          const scoreB = scoreTeamWithUnit(teamB, teamA, members);
-          if (scoreA <= scoreB) teamA.push(...members);
-          else teamB.push(...members);
+          return;
         }
+        if (bFits && !aFits) {
+          teamB.push(...members);
+          return;
+        }
+
+        // HARD GUARANTEE: Always ensure BOTH teams get at least one starting pitcher before stacking starters on one side
+        const unitHasStarter = members.some((m) => canStartPitch(m));
+        if (unitHasStarter) {
+          const aHasStarter = teamA.some((m) => canStartPitch(m));
+          const bHasStarter = teamB.some((m) => canStartPitch(m));
+          if (aHasStarter && !bHasStarter && bFits) {
+            teamB.push(...members);
+            return;
+          }
+          if (bHasStarter && !aHasStarter && aFits) {
+            teamA.push(...members);
+            return;
+          }
+        }
+
+        const scoreA = scoreTeamWithUnit(teamA, teamB, members);
+        const scoreB = scoreTeamWithUnit(teamB, teamA, members);
+        if (scoreA <= scoreB) teamA.push(...members);
+        else teamB.push(...members);
       };
 
       if (aiMode === 'balanced') {
-        // Assign friend groups first (largest power first) so teams balance around them
-        activeGroupUnits
-          .sort((a, b) => b.power - a.power)
+        // 1) Assign friend groups containing starters first, then other friend groups
+        [...activeGroupUnits]
+          .sort((a, b) => {
+            const as = a.members.some((m) => canStartPitch(m)) ? 0 : 1;
+            const bs = b.members.some((m) => canStartPitch(m)) ? 0 : 1;
+            if (as !== bs) return as - bs;
+            return b.power - a.power;
+          })
           .forEach((u) => assignUnit(u.members));
 
-        // Prioritize locked-position players & starter/catcher candidates first, then bullpen-eligible, then fielders
+        // 2) Assign ALL ungrouped starting pitcher candidates FIRST so each team is guaranteed a starter
+        const ungroupedStarters = ungrouped
+          .filter((p) => canStartPitch(p))
+          .sort((a, b) => {
+            const al = getAiPlayerLockedPos(a) === 'P' ? 0 : 1;
+            const bl = getAiPlayerLockedPos(b) === 'P' ? 0 : 1;
+            if (al !== bl) return al - bl;
+            const pa = getPrefs(a).length;
+            const pb = getPrefs(b).length;
+            if (pa !== pb) return pa - pb;
+            return getPower(b) - getPower(a);
+          });
+        const starterIds = new Set(ungroupedStarters.map((p) => p.id));
+        ungroupedStarters.forEach((p) => assignUnit([p]));
+
+        // 3) Remaining locked-position & catcher candidates, then bullpen-eligible, then fielders
         const batteryPref = ungrouped
-          .filter((p) => Boolean(getAiPlayerLockedPos(p)) || canStartPitch(p) || getPrefs(p).includes('C'))
+          .filter((p) => !starterIds.has(p.id) && (Boolean(getAiPlayerLockedPos(p)) || getPrefs(p).includes('C')))
           .sort((a, b) => {
             const al = getAiPlayerLockedPos(a) ? 0 : 1;
             const bl = getAiPlayerLockedPos(b) ? 0 : 1;
             if (al !== bl) return al - bl;
             return getPower(b) - getPower(a);
           });
-        const batteryIds = new Set(batteryPref.map((p) => p.id));
+        const batteryIds = new Set([...starterIds, ...batteryPref.map((p) => p.id)]);
         const pitchers = ungrouped
           .filter((p) => !batteryIds.has(p.id) && p.pitcherEligible)
           .sort((a, b) => getPower(b) - getPower(a));
@@ -4451,17 +4973,25 @@ export default function App() {
           });
         [...batteryPref, ...pitchers, ...fielders].forEach((p) => assignUnit([p]));
       } else {
-        // Weighted random draft: shuffle friend groups first, spread starter candidates evenly, then shuffle remaining by tier
-        activeGroupUnits
-          .sort(() => Math.random() - 0.5)
-          .forEach((u) => assignUnit(u.members));
+        // Weighted random draft: place starter-containing friend groups first, then guarantee 1 starter per team
+        const starterGroups = activeGroupUnits
+          .filter((u) => u.members.some((m) => canStartPitch(m)))
+          .sort(() => Math.random() - 0.5);
+        const otherGroups = activeGroupUnits
+          .filter((u) => !u.members.some((m) => canStartPitch(m)))
+          .sort(() => Math.random() - 0.5);
+        [...starterGroups, ...otherGroups].forEach((u) => assignUnit(u.members));
 
         const draftStarters = ungrouped.filter((p) => canStartPitch(p)).sort(() => Math.random() - 0.5);
         const draftStarterIds = new Set(draftStarters.map((p) => p.id));
         draftStarters.forEach((p) => {
+          const aHas = teamA.some((m) => canStartPitch(m));
+          const bHas = teamB.some((m) => canStartPitch(m));
           const aStarters = teamA.filter((m) => canStartPitch(m)).length;
           const bStarters = teamB.filter((m) => canStartPitch(m)).length;
-          if (aStarters < bStarters && teamA.length < targetMaxPerTeam) teamA.push(p);
+          if (!aHas && bHas && teamA.length < targetMaxPerTeam) teamA.push(p);
+          else if (!bHas && aHas && teamB.length < targetMaxPerTeam) teamB.push(p);
+          else if (aStarters < bStarters && teamA.length < targetMaxPerTeam) teamA.push(p);
           else if (bStarters < aStarters && teamB.length < targetMaxPerTeam) teamB.push(p);
           else if (teamA.length <= teamB.length) teamA.push(p);
           else teamB.push(p);
@@ -7236,6 +7766,16 @@ export default function App() {
                       </div>
                     ))}
                   </div>
+
+                  {/* Share Lineup + Defensive Field Graphics CTA */}
+                  <button
+                    type="button"
+                    onClick={openAiSharePreviewModal}
+                    className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-500/20 to-sky-500/20 hover:from-emerald-500/30 hover:to-sky-500/30 border border-emerald-400/40 text-emerald-200 font-extrabold text-xs flex items-center justify-center gap-2 transition active:scale-95"
+                  >
+                    <Share2 className="w-4 h-4 text-emerald-300" />
+                    라인업 &amp; 수비 표지 이미지 공유 / 저장
+                  </button>
                 </div>
               )}
             </>
@@ -9560,6 +10100,96 @@ export default function App() {
             </div>
           );
         })()}
+
+        {/* Tab 3: AI Lineup & Field Defense Graphic Share Modal */}
+        {showAiShareModal && aiResult && (
+          <div className="fixed inset-0 z-50 bg-slate-950/90 flex items-end sm:items-center justify-center p-3">
+            <div className="w-full max-w-[400px] max-h-[90vh] bg-slate-900 border border-slate-700 rounded-2xl p-4 flex flex-col space-y-3 shadow-2xl">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-black text-slate-50 flex items-center gap-1.5">
+                    <Share2 className="w-4 h-4 text-emerald-400" />
+                    라인업 &amp; 수비 표지 공유
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    전체 대진표와 A/B팀 야구장 수비 표지 3장이 함께 생성됩니다
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAiShareModal(false)}
+                  className="p-1 text-slate-400 hover:text-slate-100"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* 3 Preview Tabs */}
+              <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                {[
+                  { key: 'matchup', label: '전체 대진표' },
+                  { key: 'fieldA', label: 'A팀 수비 표지' },
+                  { key: 'fieldB', label: 'B팀 수비 표지' },
+                ].map((t) => (
+                  <button
+                    key={t.key}
+                    type="button"
+                    onClick={() => setAiShareTab(t.key)}
+                    className={`py-1.5 px-1 rounded-lg text-[11px] font-extrabold transition ${
+                      aiShareTab === t.key
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Image Preview */}
+              <div className="flex-1 overflow-y-auto rounded-xl bg-slate-950 border border-slate-800 p-2 flex items-center justify-center">
+                {aiSharePreviews[aiShareTab] ? (
+                  <img
+                    src={aiSharePreviews[aiShareTab]}
+                    alt="라인업 미리보기"
+                    className="w-full h-auto rounded-lg shadow-lg"
+                  />
+                ) : (
+                  <div className="py-12 text-xs text-slate-500">이미지를 생성하는 중...</div>
+                )}
+              </div>
+
+              {/* Share & Download Buttons */}
+              <div className="grid grid-cols-2 gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const today = new Date().toISOString().slice(0, 10);
+                    const fileMap = {
+                      matchup: `스탯로그_라인업_${today}.png`,
+                      fieldA: `스탯로그_A팀_수비표지_${today}.png`,
+                      fieldB: `스탯로그_B팀_수비표지_${today}.png`,
+                    };
+                    triggerDownloadDataUrl(aiSharePreviews[aiShareTab], fileMap[aiShareTab]);
+                    showToast('현재 표지 이미지를 PNG로 저장했습니다!', 'emerald');
+                  }}
+                  className="py-2.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  현재 표지 저장
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShareAllAiImages}
+                  className="py-2.5 px-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 shadow-lg transition active:scale-95"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  3장 한 번에 공유
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Tab 5: Share Stat Card Modal */}
         {showShareCardModal && statPlayer && (
