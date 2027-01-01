@@ -44,7 +44,7 @@ const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const AI_STATE_STORAGE_KEY = 'statlog_ai_balance_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.25';
+const APP_VERSION = 'Beta 1.9.30';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -1381,7 +1381,9 @@ export default function App() {
   const [showPitcherModal, setShowPitcherModal] = useState(false);
   const [showLineupModal, setShowLineupModal] = useState(false);
   const [lineupModalTeam, setLineupModalTeam] = useState('our');
-  const [gameOverModal, setGameOverModal] = useState(null); // { title: '경기 종료' | '끝내기', awayScore, homeScore, inningText }
+  const [gameOverModal, setGameOverModal] = useState(null); // { title: '경기 종료' | '끝내기', awayScore, homeScore, inningText, completedGame }
+  const [gameSummaryShareGame, setGameSummaryShareGame] = useState(null);
+  const [gameSummaryImageUrl, setGameSummaryImageUrl] = useState('');
   const [showStartGameModal, setShowStartGameModal] = useState(false);
   const [selectedStartInnings, setSelectedStartInnings] = useState(5);
   const [selectedStartZoneMode, setSelectedStartZoneMode] = useState('catcher');
@@ -1510,6 +1512,10 @@ export default function App() {
   const [rankingSource, setRankingSource] = useState('all'); // 'all' | 'completed'
   const [statViewMode, setStatViewMode] = useState('batter'); // 'batter' | 'pitcher'
   const [statZoneFilter, setStatZoneFilter] = useState('catcher'); // 'catcher' | 'strikezone'
+  const [showMatchupPanel, setShowMatchupPanel] = useState(false);
+  const [matchupRoleTab, setMatchupRoleTab] = useState('asBatter'); // 'asBatter' | 'asPitcher' | 'direct'
+  const [matchupBatterId, setMatchupBatterId] = useState('');
+  const [matchupPitcherId, setMatchupPitcherId] = useState('');
   const [showPhotoModal, setShowPhotoModal] = useState(false);
   const [showShareCardModal, setShowShareCardModal] = useState(false);
 
@@ -2038,14 +2044,6 @@ export default function App() {
     });
     const tieredFinalPlayers = applyAutoTiers(finalPlayers);
 
-    setGameOverModal({
-      title,
-      awayScore: finalAway,
-      homeScore: finalHome,
-      inningText: `${prev.inning}회${prev.isBottom ? '말' : '초'}`,
-      decision,
-    });
-
     const pNameById = (pid) =>
       finalPlayers.find((x) => x.id === pid)?.name ||
       prev.players.find((x) => x.id === pid)?.name ||
@@ -2128,6 +2126,15 @@ export default function App() {
       },
       gameLogs: JSON.parse(JSON.stringify(prev.gameTimeline || [])),
     };
+
+    setGameOverModal({
+      title,
+      awayScore: finalAway,
+      homeScore: finalHome,
+      inningText: `${prev.inning}회${prev.isBottom ? '말' : '초'}`,
+      decision,
+      completedGame: newCompletedGame,
+    });
 
     return {
       ...prev,
@@ -2858,6 +2865,184 @@ export default function App() {
       gameHistoryStack: [...prev.gameHistoryStack, createSnapshot(prev)],
     }));
     showToast('볼카운트가 0-0으로 초기화되었습니다', 'slate');
+  };
+
+  // Wild Pitch (폭투): advance all runners on base by exactly 1 base (3rd scores) without affecting outs/batter/SB
+  const handleWildPitch = () => {
+    if (!state.bases.first && !state.bases.second && !state.bases.third) {
+      showToast('루상에 진루할 주자가 없습니다.', 'amber');
+      return;
+    }
+    const willScore = Boolean(state.bases.third);
+    setState((prev) => {
+      if (!prev.bases.first && !prev.bases.second && !prev.bases.third) return prev;
+      const snap = createSnapshot(prev);
+      const playersCopy = JSON.parse(JSON.stringify(prev.players));
+      const pIdxMap = {};
+      playersCopy.forEach((p, i) => {
+        pIdxMap[p.id] = i;
+      });
+      const bKey = prev.zoneMode === 'strikezone' ? 'szBatterRaw' : 'batterRaw';
+      const pKey = prev.zoneMode === 'strikezone' ? 'szPitcherRaw' : 'pitcherRaw';
+
+      const prevFirst = prev.bases.first ? { ...prev.bases.first } : null;
+      const prevSecond = prev.bases.second ? { ...prev.bases.second } : null;
+      const prevThird = prev.bases.third ? { ...prev.bases.third } : null;
+
+      const nextBases = {
+        first: null,
+        second: prevFirst,
+        third: prevSecond,
+      };
+
+      let nextAway = prev.awayScore;
+      let nextHome = prev.homeScore;
+      const nextPitcherGameRuns = JSON.parse(JSON.stringify(prev.pitcherGameRuns));
+      const newRe24Runs = [];
+      const newDecisionEvs = [];
+      const regInnings = prev.regulationInnings === 7 ? 7 : 5;
+      let scoredRuns = 0;
+
+      if (prevThird) {
+        scoredRuns = 1;
+        const isEarned = !prevThird.reachedOnError && prev.virtualOuts < 3;
+        if (prev.isBottom) nextHome += 1;
+        else nextAway += 1;
+        if (prevThird.playerId && pIdxMap[prevThird.playerId] !== undefined) {
+          playersCopy[pIdxMap[prevThird.playerId]][bKey].runs += 1;
+        }
+        const respId = prevThird.responsiblePitcherId || activePitcher?.id;
+        if (respId && pIdxMap[respId] !== undefined) {
+          playersCopy[pIdxMap[respId]][pKey].runsAllowed += 1;
+          if (isEarned) playersCopy[pIdxMap[respId]][pKey].earnedRuns += 1;
+          if (!nextPitcherGameRuns[respId]) nextPitcherGameRuns[respId] = { runs: 0, earned: 0 };
+          nextPitcherGameRuns[respId].runs += 1;
+          if (isEarned) nextPitcherGameRuns[respId].earned += 1;
+        }
+        newRe24Runs.push({
+          type: 'RUN_SCORED',
+          runnerResponsiblePitcherId: respId,
+          activePitcherId: activePitcher?.id || null,
+          activePitcherName: activePitcher?.name || '투수',
+        });
+        newDecisionEvs.push({
+          type: 'RUN',
+          scoringTeam: prev.isBottom ? 'home' : 'away',
+          responsiblePitcherId: respId,
+          inning: prev.inning,
+          isBottom: prev.isBottom,
+          isWalkOff: prev.inning >= regInnings && prev.isBottom && nextHome > nextAway,
+        });
+      }
+
+      const recomputedPlayers = applyAutoTiers(playersCopy.map(computeDerivedStats));
+      const movedDesc = [
+        prevThird ? '3루→홈(득점)' : null,
+        prevSecond ? '2루→3루' : null,
+        prevFirst ? '1루→2루' : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+
+      const newLog = {
+        id: `log_wp_${Date.now()}`,
+        inning: prev.inning,
+        isBottom: prev.isBottom,
+        batterId: currentBatter?.id || prevThird?.playerId || prevSecond?.playerId || prevFirst?.playerId || null,
+        pitcherId: activePitcher?.id || null,
+        result: '폭투',
+        rbi: 0,
+        runsScored: scoredRuns,
+        earnedRuns: 0,
+        note: `폭투 진루 (${movedDesc})`,
+        timestamp: `${prev.inning}회${prev.isBottom ? '말' : '초'}`,
+        type: 'play',
+      };
+      const updatedTimeline = [newLog, ...prev.gameTimeline];
+      const combinedDecisionEvents = [...(prev.decisionEvents || []), ...newDecisionEvs];
+
+      if (scoredRuns > 0 && prev.inning >= regInnings && prev.isBottom && nextHome > nextAway) {
+        return buildGameEndResetState(
+          { ...prev, gameTimeline: updatedTimeline, decisionEvents: combinedDecisionEvents },
+          recomputedPlayers,
+          '끝내기',
+          nextAway,
+          nextHome
+        );
+      }
+
+      return {
+        ...prev,
+        players: recomputedPlayers,
+        bases: nextBases,
+        awayScore: nextAway,
+        homeScore: nextHome,
+        inningScores: (() => {
+          const copy = {
+            away: { ...(prev.inningScores?.away || {}) },
+            home: { ...(prev.inningScores?.home || {}) },
+          };
+          if (scoredRuns > 0) {
+            const side = prev.isBottom ? 'home' : 'away';
+            copy[side][prev.inning] = (copy[side][prev.inning] || 0) + scoredRuns;
+          }
+          return copy;
+        })(),
+        pitcherGameRuns: nextPitcherGameRuns,
+        gameTimeline: updatedTimeline,
+        re24Events: [...(prev.re24Events || []), ...newRe24Runs],
+        decisionEvents: combinedDecisionEvents,
+        gameHistoryStack: [...prev.gameHistoryStack, snap],
+      };
+    });
+    setBaseActionMode(null);
+    showToast(
+      willScore ? '폭투! 주자 전원 1루씩 진루 (1득점 반영)' : '폭투! 주자 전원 1루씩 진루',
+      'emerald'
+    );
+  };
+
+  // Skip current batter (조퇴/부상/자리비움 시 아웃 없이 다음 타자로 이동)
+  const handleSkipBatter = () => {
+    if (!activeLineup || activeLineup.length < 2) {
+      showToast('건너뛸 다음 타자가 없습니다.', 'amber');
+      return;
+    }
+    const skippedName = currentBatter?.name || `${(activeBatterIdx % activeLineup.length) + 1}번 타자`;
+    setState((prev) => {
+      const snap = createSnapshot(prev);
+      const nextOurIdx = prev.isBottom
+        ? prev.ourBatterIndex
+        : advanceBatterIndex(prev.ourLineup, prev.ourBatterIndex);
+      const nextOppIdx = prev.isBottom
+        ? advanceBatterIndex(prev.opponentLineup, prev.oppBatterIndex)
+        : prev.oppBatterIndex;
+      const skipLog = {
+        id: `log_skip_${Date.now()}`,
+        inning: prev.inning,
+        isBottom: prev.isBottom,
+        batterId: currentBatter?.id || null,
+        pitcherId: activePitcher?.id || null,
+        result: '타석 스킵',
+        rbi: 0,
+        runsScored: 0,
+        earnedRuns: 0,
+        note: `${skippedName} 타석 스킵 (조퇴·부상 등)`,
+        timestamp: `${prev.inning}회${prev.isBottom ? '말' : '초'}`,
+        type: 'info',
+      };
+      return {
+        ...prev,
+        ourBatterIndex: nextOurIdx,
+        oppBatterIndex: nextOppIdx,
+        balls: 0,
+        strikes: 0,
+        pitchCount: 0,
+        gameTimeline: [skipLog, ...prev.gameTimeline],
+        gameHistoryStack: [...prev.gameHistoryStack, snap],
+      };
+    });
+    showToast(`${skippedName} 타석 스킵 → 다음 타자로 이동`, 'amber');
   };
 
   // Toggle base runner or execute active baseActionMode (도루 / 도루 저지 / 견제사)
@@ -4015,6 +4200,99 @@ export default function App() {
     [state.completedGames, statZoneFilter]
   );
 
+  // Batter vs Pitcher Head-to-Head (투타 맞대결 전적) aggregated from completed games + active live game
+  const headToHeadStats = useMemo(() => {
+    const NON_PA_RESULTS = new Set(['도루', '도루 저지', '견제사', '폭투', '타석 스킵']);
+    const pairMap = {}; // `${batterId}__${pitcherId}` -> stats + logs
+
+    const ingestLogs = (logs, gameLabel) => {
+      (logs || []).forEach((l) => {
+        if (!l || !l.batterId || !l.pitcherId) return;
+        const r = l.result;
+        if (!r || NON_PA_RESULTS.has(r) || l.type === 'info') return;
+        const key = `${l.batterId}__${l.pitcherId}`;
+        if (!pairMap[key]) {
+          pairMap[key] = {
+            batterId: l.batterId,
+            pitcherId: l.pitcherId,
+            pa: 0,
+            ab: 0,
+            hits: 0,
+            doubles: 0,
+            triples: 0,
+            hr: 0,
+            rbi: 0,
+            bb: 0,
+            hbp: 0,
+            so: 0,
+            sf: 0,
+            tb: 0,
+            logs: [],
+          };
+        }
+        const st = pairMap[key];
+        st.pa += 1;
+        if (r === '1루타') {
+          st.ab += 1;
+          st.hits += 1;
+          st.tb += 1;
+        } else if (r === '2루타') {
+          st.ab += 1;
+          st.hits += 1;
+          st.doubles += 1;
+          st.tb += 2;
+        } else if (r === '3루타') {
+          st.ab += 1;
+          st.hits += 1;
+          st.triples += 1;
+          st.tb += 3;
+        } else if (r === '홈런') {
+          st.ab += 1;
+          st.hits += 1;
+          st.hr += 1;
+          st.tb += 4;
+        } else if (r === '삼진') {
+          st.ab += 1;
+          st.so += 1;
+        } else if (['땅볼 아웃', '뜬공 아웃', '직선타', '병살타', '실책 출루'].includes(r)) {
+          st.ab += 1;
+        } else if (r === '볼넷') {
+          st.bb += 1;
+        } else if (r === '사구(몸맞는공)') {
+          st.hbp += 1;
+        } else if (r === '희생플라이') {
+          st.sf += 1;
+        }
+        if (l.rbi > 0) st.rbi += l.rbi;
+        st.logs.push({
+          gameLabel,
+          timestamp: l.timestamp || `${l.inning || 1}회${l.isBottom ? '말' : '초'}`,
+          result: r,
+          rbi: l.rbi || 0,
+        });
+      });
+    };
+
+    if ((state.zoneMode || 'catcher') === statZoneFilter && (state.gameTimeline || []).length > 0) {
+      ingestLogs(state.gameTimeline, '진행중 경기');
+    }
+    filteredCompletedGames.forEach((g) => {
+      ingestLogs(g.gameLogs, `${g.date || ''} 제${g.gameNumber || 1}경기`);
+    });
+
+    const finalize = (st) => {
+      const avg = st.ab > 0 ? st.hits / st.ab : 0;
+      const obpDenom = st.ab + st.bb + st.hbp + st.sf;
+      const obp = obpDenom > 0 ? (st.hits + st.bb + st.hbp) / obpDenom : 0;
+      const slg = st.ab > 0 ? st.tb / st.ab : 0;
+      const ops = obp + slg;
+      return { ...st, avg, obp, slg, ops };
+    };
+
+    const allPairs = Object.values(pairMap).map(finalize);
+    return { pairMap, allPairs, finalize };
+  }, [filteredCompletedGames, state.gameTimeline, state.zoneMode, statZoneFilter]);
+
   const seasonTitleLeaders = useMemo(() => {
     const isSz = statZoneFilter === 'strikezone';
     const rows =
@@ -4431,6 +4709,87 @@ export default function App() {
         oppBatterIndex: 0,
       };
     });
+  };
+
+  // Check if the current game is still before the first pitch/play (safe to swap 초/말 sides)
+  const isPreFirstPlay =
+    state.inning === 1 &&
+    !state.isBottom &&
+    state.outs === 0 &&
+    state.awayScore === 0 &&
+    state.homeScore === 0 &&
+    state.balls === 0 &&
+    state.strikes === 0 &&
+    !state.bases?.first &&
+    !state.bases?.second &&
+    !state.bases?.third &&
+    (state.gameTimeline || []).length === 0;
+
+  // Swap Top-batting (우리팀·초·원정) <-> Bottom-batting (상대팀·말·홈) right before game starts
+  const handleSwapTopBottomSides = () => {
+    if (!isPreFirstPlay) {
+      showToast('경기 시작 전(1회초 0-0, 첫 투구 전)에만 초·말 공격을 바꿀 수 있습니다', 'amber');
+      return;
+    }
+    setState((prev) => {
+      const nextOurLineup = prev.opponentLineup;
+      const nextOppLineup = prev.ourLineup;
+      const nextOurDedicated = prev.oppDedicatedPitcherId;
+      const nextOppDedicated = prev.ourDedicatedPitcherId;
+      const nextOurCurrent = prev.oppCurrentPitcherId;
+      const nextOppCurrent = prev.ourCurrentPitcherId;
+      const swappedPlayers = prev.players.map((p) => {
+        if (p.team === 'our') return { ...p, team: 'opponent' };
+        if (p.team === 'opponent') return { ...p, team: 'our' };
+        return p;
+      });
+      return {
+        ...prev,
+        players: swappedPlayers,
+        ourLineup: nextOurLineup,
+        opponentLineup: nextOppLineup,
+        ourDedicatedPitcherId: nextOurDedicated,
+        oppDedicatedPitcherId: nextOppDedicated,
+        ourCurrentPitcherId: nextOurCurrent,
+        oppCurrentPitcherId: nextOppCurrent,
+        activePitcherId: prev.isBottom ? nextOurCurrent : nextOppCurrent,
+        ourBatterIndex: prev.oppBatterIndex,
+        oppBatterIndex: prev.ourBatterIndex,
+      };
+    });
+    if (aiResult) {
+      setAiResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              teamA: prev.teamB,
+              teamB: prev.teamA,
+              probA: prev.probB,
+              probB: prev.probA,
+            }
+          : prev
+      );
+      setSwapPosTarget(null);
+    }
+    showToast('초 공격(원정) ↔ 말 공격(홈) 팀을 맞바꿨습니다', 'emerald');
+  };
+
+  // Swap AI Team A (초 공격) <-> AI Team B (말 공격) directly in Tab 3
+  const handleSwapAiTeamSides = () => {
+    if (!aiResult) return;
+    const swapped = {
+      ...aiResult,
+      teamA: aiResult.teamB,
+      teamB: aiResult.teamA,
+      probA: aiResult.probB,
+      probB: aiResult.probA,
+    };
+    setAiResult(swapped);
+    setSwapPosTarget(null);
+    if (isPreFirstPlay) {
+      applyAiLineupToEditor(swapped);
+    }
+    showToast('A팀(초 공격) ↔ B팀(말 공격) 순서를 맞바꿨습니다', 'emerald');
   };
 
   // Manual swap/move player between AI Team A and Team B with live win-prob & position recalculation
@@ -5013,6 +5372,350 @@ export default function App() {
       setTimeout(() => triggerDownloadDataUrl(e.url, e.name), idx * 220);
     });
     showToast('표지 3장 저장 & 라인업 편집에 자동 반영되었습니다!', 'emerald');
+  };
+
+  // Generate Broadcast-Style Game Summary Card PNG (1080x1350) for completed game sharing
+  const generateGameSummaryCardDataUrl = (game) => {
+    if (!game) return '';
+    const W = 1080;
+    const H = 1350;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    const fontSans = 'Pretendard, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif';
+
+    // Background
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, '#070b11');
+    bgGrad.addColorStop(1, '#0f1722');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle top glow
+    const glow = ctx.createRadialGradient(W / 2, 160, 40, W / 2, 160, 560);
+    glow.addColorStop(0, 'rgba(16, 185, 129, 0.16)');
+    glow.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, 620);
+
+    // Header
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#34d399';
+    ctx.font = `800 26px ${fontSans}`;
+    const modeLabel = game.zoneMode === 'strikezone' ? '스트라이크존 경기' : '포수 경기';
+    ctx.fillText(`스탯로그 · 제${game.gameNumber || 1}경기 결과 리포트`, W / 2, 78);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `700 22px ${fontSans}`;
+    ctx.fillText(
+      `${game.date || ''}  ·  ${modeLabel}  ·  ${game.inningText || ''} ${game.title || '경기 종료'}`,
+      W / 2,
+      116
+    );
+
+    // Big Scoreboard Hero Card
+    const heroX = 56;
+    const heroY = 148;
+    const heroW = W - 112;
+    const heroH = 210;
+    drawRoundedRectPath(ctx, heroX, heroY, heroW, heroH, 28);
+    ctx.fillStyle = '#111822';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.35)';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    const awayWon = (game.awayScore ?? 0) > (game.homeScore ?? 0);
+    const homeWon = (game.homeScore ?? 0) > (game.awayScore ?? 0);
+    const resultBadgeText = awayWon ? '우리팀 승리' : homeWon ? '상대팀 승리' : '무승부';
+    const resultBadgeColor = awayWon ? '#10b981' : homeWon ? '#38bdf8' : '#f59e0b';
+
+    drawRoundedRectPath(ctx, W / 2 - 110, heroY + 22, 220, 42, 21);
+    ctx.fillStyle = awayWon
+      ? 'rgba(16, 185, 129, 0.18)'
+      : homeWon
+      ? 'rgba(56, 189, 248, 0.18)'
+      : 'rgba(245, 158, 11, 0.18)';
+    ctx.fill();
+    ctx.fillStyle = resultBadgeColor;
+    ctx.font = `900 22px ${fontSans}`;
+    ctx.fillText(resultBadgeText, W / 2, heroY + 51);
+
+    // Team names & big scores
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#34d399';
+    ctx.font = `800 26px ${fontSans}`;
+    ctx.fillText('우리팀 (초·원정)', heroX + 220, heroY + 108);
+    ctx.fillStyle = awayWon ? '#34d399' : '#f1f5f9';
+    ctx.font = `900 76px ${fontSans}`;
+    ctx.fillText(String(game.awayScore ?? 0), heroX + 220, heroY + 186);
+
+    ctx.fillStyle = '#475569';
+    ctx.font = `900 54px ${fontSans}`;
+    ctx.fillText(':', W / 2, heroY + 178);
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = `800 26px ${fontSans}`;
+    ctx.fillText('상대팀 (말·홈)', heroX + heroW - 220, heroY + 108);
+    ctx.fillStyle = homeWon ? '#38bdf8' : '#f1f5f9';
+    ctx.font = `900 76px ${fontSans}`;
+    ctx.fillText(String(game.homeScore ?? 0), heroX + heroW - 220, heroY + 186);
+
+    // Inning-by-Inning Box Score
+    const boxY = 384;
+    const boxH = 192;
+    drawRoundedRectPath(ctx, heroX, boxY, heroW, boxH, 24);
+    ctx.fillStyle = '#0c131b';
+    ctx.fill();
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const inningKeys = [
+      ...Object.keys(game.inningScores?.away || {}).map(Number),
+      ...Object.keys(game.inningScores?.home || {}).map(Number),
+    ].filter((n) => Number.isFinite(n) && n > 0);
+    const maxInn = Math.max(game.regulationInnings === 7 ? 7 : 5, ...inningKeys);
+    const innCols = Array.from({ length: maxInn }, (_, i) => i + 1);
+
+    const teamColW = 148;
+    const statColW = 68;
+    const innAreaW = heroW - teamColW - statColW * 4 - 24;
+    const innColW = innAreaW / innCols.length;
+
+    const drawBoxRow = (yPos, label, labelColor, vals, totals, isHeader = false) => {
+      ctx.textAlign = 'left';
+      ctx.fillStyle = labelColor;
+      ctx.font = `${isHeader ? 800 : 900} ${isHeader ? 20 : 24}px ${fontSans}`;
+      ctx.fillText(label, heroX + 26, yPos);
+
+      ctx.textAlign = 'center';
+      innCols.forEach((n, idx) => {
+        const cx = heroX + teamColW + innColW * idx + innColW / 2;
+        ctx.fillStyle = isHeader ? '#94a3b8' : '#e2e8f0';
+        ctx.font = `${isHeader ? 700 : 800} ${isHeader ? 20 : 24}px ${fontSans}`;
+        ctx.fillText(String(vals[idx]), cx, yPos);
+      });
+
+      const statStartX = heroX + teamColW + innAreaW + 10;
+      totals.forEach((tv, idx) => {
+        const cx = statStartX + statColW * idx + statColW / 2;
+        ctx.fillStyle = isHeader ? '#94a3b8' : idx === 0 ? labelColor : '#cbd5e1';
+        ctx.font = `${idx === 0 || isHeader ? 900 : 700} ${isHeader ? 20 : 25}px ${fontSans}`;
+        ctx.fillText(String(tv), cx, yPos);
+      });
+    };
+
+    drawBoxRow(boxY + 46, '팀', '#94a3b8', innCols, ['R', 'H', 'E', 'B'], true);
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(heroX + 20, boxY + 64);
+    ctx.lineTo(heroX + heroW - 20, boxY + 64);
+    ctx.stroke();
+
+    drawBoxRow(
+      boxY + 110,
+      '우리팀',
+      '#34d399',
+      innCols.map((n) => game.inningScores?.away?.[n] ?? '-'),
+      [game.awayScore ?? 0, game.teamHits?.away ?? 0, game.teamErrors?.away ?? 0, game.teamWalks?.away ?? 0]
+    );
+    ctx.beginPath();
+    ctx.moveTo(heroX + 20, boxY + 128);
+    ctx.lineTo(heroX + heroW - 20, boxY + 128);
+    ctx.stroke();
+
+    drawBoxRow(
+      boxY + 170,
+      '상대팀',
+      '#38bdf8',
+      innCols.map((n) => game.inningScores?.home?.[n] ?? '-'),
+      [game.homeScore ?? 0, game.teamHits?.home ?? 0, game.teamErrors?.home ?? 0, game.teamWalks?.home ?? 0]
+    );
+
+    // Pitcher Decisions Card
+    const decY = 602;
+    const decH = 178;
+    drawRoundedRectPath(ctx, heroX, decY, heroW, decH, 24);
+    ctx.fillStyle = '#111822';
+    ctx.fill();
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `800 22px ${fontSans}`;
+    ctx.fillText('투수 승리 · 패전 기록', heroX + 30, decY + 42);
+
+    const winNm = game.decisionNames?.win || playerMap[game.decision?.winning_pitcher_id]?.name || '없음';
+    const lossNm = game.decisionNames?.loss || playerMap[game.decision?.losing_pitcher_id]?.name || '없음';
+    const saveNm = game.decisionNames?.save || playerMap[game.decision?.save_pitcher_id]?.name || null;
+
+    const pillSpecs = [
+      { label: '승', name: winNm, bg: 'rgba(16, 185, 129, 0.16)', border: '#10b981', color: '#34d399' },
+      { label: '패', name: lossNm, bg: 'rgba(244, 63, 94, 0.16)', border: '#f43f5e', color: '#fb7185' },
+      ...(saveNm
+        ? [{ label: '세', name: saveNm, bg: 'rgba(56, 189, 248, 0.16)', border: '#38bdf8', color: '#7dd3fc' }]
+        : []),
+    ];
+    const pillW = (heroW - 60 - (pillSpecs.length - 1) * 16) / pillSpecs.length;
+    pillSpecs.forEach((ps, idx) => {
+      const px = heroX + 30 + idx * (pillW + 16);
+      const py = decY + 62;
+      drawRoundedRectPath(ctx, px, py, pillW, 60, 16);
+      ctx.fillStyle = ps.bg;
+      ctx.fill();
+      ctx.strokeStyle = ps.border;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = ps.color;
+      ctx.font = `900 22px ${fontSans}`;
+      ctx.fillText(`${ps.label}`, px + 18, py + 38);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = `800 24px ${fontSans}`;
+      ctx.fillText(truncateCanvasText(ctx, ps.name, pillW - 66), px + 52, py + 38);
+    });
+
+    const reasonLine = game.decision?.reason_log || '공식 야구 규칙에 따라 승리·패전 투수가 판정되었습니다.';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `600 19px ${fontSans}`;
+    ctx.fillText(truncateCanvasText(ctx, reasonLine, heroW - 60), heroX + 30, decY + 154);
+
+    // Top Batters / Key Performers Card (computed from game.gameLogs)
+    const mvpY = 806;
+    const mvpH = 446;
+    drawRoundedRectPath(ctx, heroX, mvpY, heroW, mvpH, 24);
+    ctx.fillStyle = '#111822';
+    ctx.fill();
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = `900 24px ${fontSans}`;
+    ctx.fillText('주요 타자 활약 (TOP PERFORMERS)', heroX + 30, mvpY + 46);
+
+    const batterMap = {};
+    (game.gameLogs || []).forEach((l) => {
+      if (!l.batterId) return;
+      const r = l.result;
+      if (['도루', '도루 저지', '견제사', '폭투', '타석 스킵'].includes(r)) return;
+      if (!batterMap[l.batterId]) {
+        batterMap[l.batterId] = {
+          name: playerMap[l.batterId]?.name || '선수',
+          team: l.isBottom ? '상대팀' : '우리팀',
+          hits: 0,
+          hr: 0,
+          rbi: 0,
+          bb: 0,
+          ab: 0,
+        };
+      }
+      const st = batterMap[l.batterId];
+      if (['1루타', '2루타', '3루타', '홈런'].includes(r)) {
+        st.hits += 1;
+        st.ab += 1;
+        if (r === '홈런') st.hr += 1;
+      } else if (['삼진', '땅볼 아웃', '뜬공 아웃', '직선타', '병살타', '실책 출루'].includes(r)) {
+        st.ab += 1;
+      } else if (['볼넷', '사구(몸맞는공)'].includes(r)) {
+        st.bb += 1;
+      }
+      if (l.rbi > 0) st.rbi += l.rbi;
+    });
+
+    const topBatters = Object.values(batterMap)
+      .filter((b) => b.hits > 0 || b.rbi > 0 || b.bb > 0)
+      .sort((a, b) => (b.hr * 4 + b.hits * 2 + b.rbi * 1.5 + b.bb) - (a.hr * 4 + a.hits * 2 + a.rbi * 1.5 + a.bb))
+      .slice(0, 5);
+
+    if (topBatters.length === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = `700 24px ${fontSans}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('기록된 주요 타격 하이라이트가 없습니다', W / 2, mvpY + 230);
+    } else {
+      topBatters.forEach((b, idx) => {
+        const ry = mvpY + 74 + idx * 70;
+        drawRoundedRectPath(ctx, heroX + 26, ry, heroW - 52, 58, 16);
+        ctx.fillStyle = '#0b1118';
+        ctx.fill();
+        ctx.strokeStyle = idx === 0 ? 'rgba(251, 191, 36, 0.45)' : '#1e293b';
+        ctx.lineWidth = idx === 0 ? 2 : 1.5;
+        ctx.stroke();
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = idx === 0 ? '#fbbf24' : '#94a3b8';
+        ctx.font = `900 22px ${fontSans}`;
+        ctx.fillText(`${idx + 1}`, heroX + 48, ry + 37);
+
+        ctx.fillStyle = b.team === '우리팀' ? '#34d399' : '#38bdf8';
+        ctx.font = `800 18px ${fontSans}`;
+        ctx.fillText(b.team, heroX + 82, ry + 36);
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = `900 25px ${fontSans}`;
+        ctx.fillText(truncateCanvasText(ctx, b.name, 260), heroX + 162, ry + 38);
+
+        const parts = [];
+        if (b.ab > 0) parts.push(`${b.ab}타수 ${b.hits}안타`);
+        if (b.hr > 0) parts.push(`${b.hr}홈런`);
+        if (b.rbi > 0) parts.push(`${b.rbi}타점`);
+        if (b.bb > 0) parts.push(`${b.bb}출루`);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = idx === 0 ? '#fde68a' : '#cbd5e1';
+        ctx.font = `800 23px ${fontSans}`;
+        ctx.fillText(parts.join(' · '), heroX + heroW - 48, ry + 37);
+      });
+    }
+
+    // Footer
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#64748b';
+    ctx.font = `700 20px ${fontSans}`;
+    ctx.fillText(`스탯로그 (StatLog) · ${APP_VERSION}`, W / 2, H - 34);
+
+    return canvas.toDataURL('image/png');
+  };
+
+  const handleOpenGameSummaryShare = (game) => {
+    if (!game) return;
+    const url = generateGameSummaryCardDataUrl(game);
+    setGameSummaryShareGame(game);
+    setGameSummaryImageUrl(url);
+  };
+
+  const handleDownloadGameSummaryImage = () => {
+    if (!gameSummaryImageUrl || !gameSummaryShareGame) return;
+    const fname = `statlog_경기결과_${gameSummaryShareGame.date || 'today'}_${gameSummaryShareGame.gameNumber || 1}경기.png`;
+    triggerDownloadDataUrl(gameSummaryImageUrl, fname);
+    showToast('경기 결과 요약 카드가 저장되었습니다!', 'emerald');
+  };
+
+  const handleShareGameSummaryImage = async () => {
+    if (!gameSummaryImageUrl || !gameSummaryShareGame) return;
+    const fname = `statlog_경기결과_${gameSummaryShareGame.date || 'today'}_${gameSummaryShareGame.gameNumber || 1}경기.png`;
+    try {
+      const file = dataUrlToFile(gameSummaryImageUrl, fname);
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: `스탯로그 제${gameSummaryShareGame.gameNumber || 1}경기 결과`,
+          text: `우리팀 ${gameSummaryShareGame.awayScore} : ${gameSummaryShareGame.homeScore} 상대팀 (${gameSummaryShareGame.inningText || ''} ${gameSummaryShareGame.title || '경기 종료'})`,
+          files: [file],
+        });
+        showToast('경기 결과 카드를 공유했습니다!', 'emerald');
+        return;
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+    }
+    triggerDownloadDataUrl(gameSummaryImageUrl, fname);
+    showToast('경기 결과 요약 카드가 저장되었습니다!', 'emerald');
   };
 
   // Tab 3: Reset only AI team result (keep attendees & position preferences)
@@ -6089,11 +6792,12 @@ export default function App() {
           {/* ================= TAB 1: 경기 기록 ================= */}
           {activeTab === 'record' && (
             <>
-              {/* Top Utility Strip (2-row pill layout) */}
-              <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-3 space-y-2.5">
-                <div className="flex items-center gap-1.5 overflow-x-auto">
+              {/* Top Utility Strip (3-row x 3-col clean grid, no horizontal scroll) */}
+              <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-3 space-y-2">
+                {/* Row 1: 1회초 공격 · 공수 교대 · 라이트 */}
+                <div className="grid grid-cols-3 gap-1.5">
                   <span
-                    className={`px-2.5 py-1.5 rounded-full text-[11px] font-extrabold tracking-tight border whitespace-nowrap shrink-0 ${
+                    className={`px-2 py-1.5 rounded-full text-[11px] font-extrabold tracking-tight border flex items-center justify-center whitespace-nowrap ${
                       state.isBottom
                         ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
                         : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40'
@@ -6104,9 +6808,9 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleManualHalfSwitch}
-                    className="statlog-switch-btn px-2.5 py-1.5 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-[11px] font-bold flex items-center gap-1 border border-slate-700 transition whitespace-nowrap shrink-0"
+                    className="statlog-switch-btn px-2 py-1.5 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-[11px] font-bold flex items-center justify-center gap-1 border border-slate-700 transition whitespace-nowrap"
                   >
-                    <ArrowLeftRight className="w-3 h-3 text-emerald-400" />
+                    <ArrowLeftRight className="w-3 h-3 text-emerald-400 shrink-0" />
                     공수 교대
                   </button>
                   <button
@@ -6122,22 +6826,47 @@ export default function App() {
                       );
                     }}
                     title="밝은/어두운 테마 전환"
-                    className="statlog-theme-btn px-2.5 py-1.5 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-[11px] font-bold flex items-center gap-1 border border-slate-700 transition whitespace-nowrap shrink-0 active:scale-95"
+                    className="statlog-theme-btn px-2 py-1.5 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-[11px] font-bold flex items-center justify-center gap-1 border border-slate-700 transition whitespace-nowrap active:scale-95"
                   >
                     {isLightTheme ? (
                       <>
-                        <Moon className="w-3 h-3 text-sky-400" />
+                        <Moon className="w-3 h-3 text-sky-400 shrink-0" />
                         <span>다크</span>
                       </>
                     ) : (
                       <>
-                        <Sun className="w-3 h-3 text-amber-400" />
+                        <Sun className="w-3 h-3 text-amber-400 shrink-0" />
                         <span>라이트</span>
                       </>
                     )}
                   </button>
+                </div>
+
+                {/* Row 2: 되돌리기 · 투수 교체 · 포수(S존) */}
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={state.gameHistoryStack.length === 0}
+                    onClick={handleUndo}
+                    className={`px-2 py-1.5 rounded-full text-[11px] font-bold flex items-center justify-center gap-1 border transition whitespace-nowrap ${
+                      state.gameHistoryStack.length === 0
+                        ? 'bg-slate-950/60 border-slate-800 text-slate-600 cursor-not-allowed'
+                        : 'bg-slate-800/80 hover:bg-slate-700 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    <Undo2 className="w-3 h-3 text-amber-400/80 shrink-0" />
+                    되돌리기
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPitcherModal(true)}
+                    className="px-2 py-1.5 rounded-full text-[11px] font-bold flex items-center justify-center gap-1 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-300 transition whitespace-nowrap"
+                  >
+                    <UserPlus className="w-3 h-3 shrink-0" />
+                    투수 교체
+                  </button>
                   <span
-                    className={`ml-auto px-2 py-1 rounded-full text-[10px] font-black border whitespace-nowrap shrink-0 ${
+                    className={`px-2 py-1.5 rounded-full text-[11px] font-black border flex items-center justify-center whitespace-nowrap ${
                       state.zoneMode === 'strikezone'
                         ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                         : 'bg-slate-800/80 border-slate-700 text-slate-300'
@@ -6145,6 +6874,26 @@ export default function App() {
                   >
                     {state.zoneMode === 'strikezone' ? 'S존 기구' : '포수'}
                   </span>
+                </div>
+
+                {/* Row 3: 콜드게임 · 초기화 · 경기 시작 */}
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowColdGameModal(true)}
+                    className="px-2 py-1.5 rounded-full text-[11px] font-bold flex items-center justify-center gap-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 transition whitespace-nowrap"
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    콜드게임
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowResetGameModal(true)}
+                    className="px-2 py-1.5 rounded-full text-[11px] font-bold flex items-center justify-center gap-1 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-400 transition whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3 h-3 shrink-0" />
+                    초기화
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -6153,50 +6902,10 @@ export default function App() {
                       setStartGameFromAi(false);
                       setShowStartGameModal(true);
                     }}
-                    className="px-2.5 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-[11px] font-black flex items-center gap-1 shadow transition active:scale-95 whitespace-nowrap shrink-0"
+                    className="px-2 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-[11px] font-black flex items-center justify-center gap-1 shadow transition active:scale-95 whitespace-nowrap"
                   >
-                    <Activity className="w-3 h-3" />
+                    <Activity className="w-3 h-3 shrink-0" />
                     경기 시작
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <button
-                    type="button"
-                    disabled={state.gameHistoryStack.length === 0}
-                    onClick={handleUndo}
-                    className={`px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 border transition whitespace-nowrap ${
-                      state.gameHistoryStack.length === 0
-                        ? 'bg-slate-950/60 border-slate-800 text-slate-600 cursor-not-allowed'
-                        : 'bg-slate-800/80 hover:bg-slate-700 border-slate-700 text-slate-200'
-                    }`}
-                  >
-                    <Undo2 className="w-3 h-3 text-amber-400/80" />
-                    되돌리기
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowPitcherModal(true)}
-                    className="px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-sky-300 transition whitespace-nowrap"
-                  >
-                    <UserPlus className="w-3 h-3" />
-                    투수 교체
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowColdGameModal(true)}
-                    className="px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 transition whitespace-nowrap"
-                  >
-                    <AlertTriangle className="w-3 h-3" />
-                    콜드게임
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowResetGameModal(true)}
-                    className="px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-400 transition whitespace-nowrap"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    초기화
                   </button>
                 </div>
               </div>
@@ -6220,6 +6929,17 @@ export default function App() {
                     <span className="text-[10px] text-slate-500 font-medium">
                       가상아웃 {state.virtualOuts}
                     </span>
+                    {isPreFirstPlay && (
+                      <button
+                        type="button"
+                        onClick={handleSwapTopBottomSides}
+                        className="mt-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-[10px] font-extrabold flex items-center gap-1 transition active:scale-95 whitespace-nowrap"
+                        title="경기 시작 직전 초 공격(원정)과 말 공격(홈) 팀을 맞바꿉니다"
+                      >
+                        <ArrowLeftRight className="w-3 h-3" />
+                        초·말 바꾸기
+                      </button>
+                    )}
                   </div>
                   <div>
                     <div className="text-[11px] font-semibold text-slate-400">상대팀 (말·홈)</div>
@@ -6370,18 +7090,28 @@ export default function App() {
                       {activeLineup.length}명 + P
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLineupModalTeam(state.isBottom ? 'opponent' : 'our');
-                      setPinchStep(0);
-                      setShowLineupModal(true);
-                    }}
-                    className="statlog-lineup-btn px-3 py-1 rounded-full bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 text-xs font-bold flex items-center gap-1.5 transition"
-                  >
-                    <ListFilter className="w-3.5 h-3.5" />
-                    라인업 편집
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleSkipBatter}
+                      className="px-2.5 py-1 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-bold transition active:scale-95"
+                      title="조퇴·부상 등으로 현재 타자를 아웃 없이 건너뜁니다"
+                    >
+                      타석 스킵
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLineupModalTeam(state.isBottom ? 'opponent' : 'our');
+                        setPinchStep(0);
+                        setShowLineupModal(true);
+                      }}
+                      className="statlog-lineup-btn px-3 py-1 rounded-full bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 text-xs font-bold flex items-center gap-1.5 transition"
+                    >
+                      <ListFilter className="w-3.5 h-3.5" />
+                      라인업 편집
+                    </button>
+                  </div>
                 </div>
 
                 {/* Current & On Deck Highlights */}
@@ -6794,17 +7524,32 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => recordPlay('포수 타격방해')}
-                      className="py-2.5 px-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-bold text-[11px] active:scale-95 transition"
+                      className="py-2.5 px-1 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-extrabold text-[11px] active:scale-95 transition"
                     >
                       포수 타격방해
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => recordPlay('희생플라이')}
-                      className="py-2.5 px-1 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-extrabold text-[11px] active:scale-95 transition"
-                    >
-                      희생플라이
-                    </button>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => recordPlay('희생플라이')}
+                        className="py-2.5 px-0.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-extrabold text-[11px] active:scale-95 transition"
+                        title="희생플라이 기록"
+                      >
+                        희플
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleWildPitch}
+                        className={`py-2.5 px-0.5 rounded-xl font-extrabold text-[11px] border active:scale-95 transition ${
+                          !state.bases.first && !state.bases.second && !state.bases.third
+                            ? 'bg-sky-500/10 border-sky-500/20 text-sky-400/50'
+                            : 'bg-sky-500/20 hover:bg-sky-500/30 border-sky-500/40 text-sky-300'
+                        }`}
+                        title="폭투: 루상 모든 주자 1베이스씩 진루"
+                      >
+                        폭투
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-3 gap-1.5 mt-1.5">
                     <button
@@ -7506,6 +8251,16 @@ export default function App() {
                                   )}
                                 </div>
                               </div>
+
+                              {/* 5. Share Game Summary Card PNG */}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenGameSummaryShare(game)}
+                                className="w-full py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-extrabold text-[11px] flex items-center justify-center gap-1.5 transition active:scale-95"
+                              >
+                                <Share2 className="w-3.5 h-3.5" />
+                                경기 결과 요약 카드 이미지 공유 / 저장
+                              </button>
                             </div>
                           )}
                         </div>
@@ -8184,9 +8939,9 @@ export default function App() {
                   {/* Win Probability Balance Bar */}
                   <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-2">
                     <div className="flex items-center justify-between text-xs font-extrabold">
-                      <span className="text-emerald-400">A팀 {aiResult.probA}%</span>
+                      <span className="text-emerald-400">A팀(초) {aiResult.probA}%</span>
                       <span className="text-[11px] text-slate-400">예상 승률 밸런스</span>
-                      <span className="text-sky-400">B팀 {aiResult.probB}%</span>
+                      <span className="text-sky-400">B팀(말) {aiResult.probB}%</span>
                     </div>
                     <div className="h-3 rounded-full overflow-hidden bg-slate-800 flex">
                       <div
@@ -8198,8 +8953,19 @@ export default function App() {
                         style={{ width: `${aiResult.probB}%` }}
                       />
                     </div>
-                    <div className="text-[10px] text-slate-400 text-center">
-                      이름 터치: 반대 팀 이동 · 포지션 배지 터치: 같은 팀 수비 맞교환
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[10px] text-slate-400 leading-tight">
+                        이름 터치: 팀 이동 · 배지 터치: 수비 맞교환
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleSwapAiTeamSides}
+                        className="px-2.5 py-1 rounded-full bg-slate-950 hover:bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-extrabold flex items-center gap-1 shrink-0 transition active:scale-95"
+                        title="초 공격(A팀)과 말 공격(B팀)을 맞바꿉니다"
+                      >
+                        <ArrowLeftRight className="w-3 h-3" />
+                        초·말 바꾸기
+                      </button>
                     </div>
                     {swapPosTarget && (
                       <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-sky-500/15 border border-sky-400/40 text-[10px] text-sky-200 font-bold">
@@ -8834,6 +9600,315 @@ export default function App() {
                 )}
               </div>
 
+              {/* Batter vs Pitcher Head-to-Head Matchup Card (투타 맞대결 전적 보기) */}
+              {(() => {
+                const asBatterList = headToHeadStats.allPairs
+                  .filter((p) => p.batterId === statPlayer.id)
+                  .sort((a, b) => b.pa - a.pa || b.ops - a.ops);
+                const asPitcherList = headToHeadStats.allPairs
+                  .filter((p) => p.pitcherId === statPlayer.id)
+                  .sort((a, b) => b.pa - a.pa || a.ops - b.ops);
+
+                const effectiveBatterId = matchupBatterId || statPlayer.id;
+                const defaultOppPitcherId =
+                  asBatterList[0]?.pitcherId ||
+                  state.players.find((p) => p.id !== effectiveBatterId)?.id ||
+                  '';
+                const effectivePitcherId = matchupPitcherId || defaultOppPitcherId;
+                const rawDirect = headToHeadStats.pairMap[`${effectiveBatterId}__${effectivePitcherId}`];
+                const directRecord = rawDirect ? headToHeadStats.finalize(rawDirect) : null;
+
+                return (
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowMatchupPanel((v) => !v)}
+                      className="w-full flex items-center justify-between gap-2 text-left"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <ArrowLeftRight className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        <span className="text-xs font-black text-slate-100 truncate">
+                          투타 맞대결 전적 보기
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-full bg-slate-950 border border-slate-800 text-[10px] font-bold text-sky-300 shrink-0">
+                          타자 {asBatterList.length} · 투수 {asPitcherList.length}
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-extrabold text-emerald-400 shrink-0">
+                        {showMatchupPanel ? '접기 ▲' : '열기 ▼'}
+                      </span>
+                    </button>
+
+                    {showMatchupPanel && (
+                      <div className="space-y-2.5 pt-1 border-t border-slate-800/80">
+                        {/* 3-way sub-tabs */}
+                        <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[11px] font-extrabold">
+                          <button
+                            type="button"
+                            onClick={() => setMatchupRoleTab('asBatter')}
+                            className={`py-1.5 rounded-lg transition ${
+                              matchupRoleTab === 'asBatter'
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            타자 기준 ({asBatterList.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMatchupRoleTab('asPitcher')}
+                            className={`py-1.5 rounded-lg transition ${
+                              matchupRoleTab === 'asPitcher'
+                                ? 'bg-sky-500 text-slate-950'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            투수 기준 ({asPitcherList.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMatchupRoleTab('direct');
+                              if (!matchupBatterId) setMatchupBatterId(statPlayer.id);
+                              if (!matchupPitcherId && defaultOppPitcherId) {
+                                setMatchupPitcherId(defaultOppPitcherId);
+                              }
+                            }}
+                            className={`py-1.5 rounded-lg transition ${
+                              matchupRoleTab === 'direct'
+                                ? 'bg-amber-400 text-slate-950'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            1:1 직접 비교
+                          </button>
+                        </div>
+
+                        {matchupRoleTab === 'asBatter' && (
+                          asBatterList.length === 0 ? (
+                            <div className="text-[11px] text-slate-500 text-center py-4 bg-slate-950/60 rounded-xl border border-slate-800/60">
+                              {statPlayer.name} 선수의 투수 상대 타격 기록이 아직 없습니다.
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                              {asBatterList.map((rec) => {
+                                const opp = playerMap[rec.pitcherId];
+                                const isStrong = rec.pa >= 2 && (rec.avg >= 0.35 || rec.ops >= 0.9);
+                                const isWeak = rec.pa >= 2 && rec.ab >= 2 && rec.hits === 0;
+                                return (
+                                  <button
+                                    key={rec.pitcherId}
+                                    type="button"
+                                    onClick={() => {
+                                      setMatchupBatterId(statPlayer.id);
+                                      setMatchupPitcherId(rec.pitcherId);
+                                      setMatchupRoleTab('direct');
+                                    }}
+                                    className="w-full text-left bg-slate-950 hover:bg-slate-900 border border-slate-800 rounded-xl p-2.5 transition"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="text-[10px] font-bold text-slate-500">vs</span>
+                                        <span className="text-xs font-extrabold text-slate-100 truncate">
+                                          {opp?.name || '투수'}
+                                        </span>
+                                        {isStrong && (
+                                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-black shrink-0">
+                                            강세
+                                          </span>
+                                        )}
+                                        {isWeak && (
+                                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[9px] font-black shrink-0">
+                                            천적
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                                        <span className="text-xs font-black text-emerald-400">
+                                          {formatAvg(rec.avg)}
+                                        </span>
+                                        <span className="text-[10px] font-bold text-slate-400">
+                                          OPS {formatOps(rec.ops)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <div className="text-[10px] text-slate-400 mt-1 flex flex-wrap gap-x-2 gap-y-0.5 tabular-nums">
+                                      <span>{rec.pa}타석 {rec.ab}타수 {rec.hits}안타</span>
+                                      {rec.hr > 0 && <span className="text-amber-300 font-bold">{rec.hr}홈런</span>}
+                                      {rec.rbi > 0 && <span className="text-emerald-300">{rec.rbi}타점</span>}
+                                      {rec.bb + rec.hbp > 0 && <span>{rec.bb + rec.hbp}사사구</span>}
+                                      {rec.so > 0 && <span className="text-rose-300">{rec.so}삼진</span>}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )
+                        )}
+
+                        {matchupRoleTab === 'asPitcher' && (
+                          asPitcherList.length === 0 ? (
+                            <div className="text-[11px] text-slate-500 text-center py-4 bg-slate-950/60 rounded-xl border border-slate-800/60">
+                              {statPlayer.name} 선수의 투수 맞대결 기록이 아직 없습니다.
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                              {asPitcherList.map((rec) => {
+                                const opp = playerMap[rec.batterId];
+                                const isDominant = rec.pa >= 2 && rec.ab >= 2 && rec.hits === 0;
+                                const isTough = rec.pa >= 2 && (rec.avg >= 0.35 || rec.ops >= 0.9);
+                                return (
+                                  <button
+                                    key={rec.batterId}
+                                    type="button"
+                                    onClick={() => {
+                                      setMatchupBatterId(rec.batterId);
+                                      setMatchupPitcherId(statPlayer.id);
+                                      setMatchupRoleTab('direct');
+                                    }}
+                                    className="w-full text-left bg-slate-950 hover:bg-slate-900 border border-slate-800 rounded-xl p-2.5 transition"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="text-[10px] font-bold text-slate-500">vs</span>
+                                        <span className="text-xs font-extrabold text-slate-100 truncate">
+                                          {opp?.name || '타자'}
+                                        </span>
+                                        {isDominant && (
+                                          <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[9px] font-black shrink-0">
+                                            압도
+                                          </span>
+                                        )}
+                                        {isTough && (
+                                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[9px] font-black shrink-0">
+                                            약세
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                                        <span className="text-xs font-black text-sky-400">
+                                          피{formatAvg(rec.avg)}
+                                        </span>
+                                        <span className="text-[10px] font-bold text-slate-400">
+                                          피OPS {formatOps(rec.ops)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <div className="text-[10px] text-slate-400 mt-1 flex flex-wrap gap-x-2 gap-y-0.5 tabular-nums">
+                                      <span>{rec.pa}타석 {rec.ab}타수 {rec.hits}피안타</span>
+                                      {rec.hr > 0 && <span className="text-rose-300 font-bold">{rec.hr}피홈런</span>}
+                                      {rec.bb + rec.hbp > 0 && <span>{rec.bb + rec.hbp}사사구</span>}
+                                      {rec.so > 0 && <span className="text-sky-300 font-bold">{rec.so}탈삼진</span>}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )
+                        )}
+
+                        {matchupRoleTab === 'direct' && (
+                          <div className="space-y-2.5">
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-bold text-emerald-400 mb-1">
+                                  타자 선택
+                                </label>
+                                <select
+                                  value={effectiveBatterId}
+                                  onChange={(e) => setMatchupBatterId(e.target.value)}
+                                  className="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-2 text-xs font-bold text-slate-100"
+                                >
+                                  {state.players.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name} (#{p.jerseyNumber})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-sky-400 mb-1">
+                                  투수 선택
+                                </label>
+                                <select
+                                  value={effectivePitcherId}
+                                  onChange={(e) => setMatchupPitcherId(e.target.value)}
+                                  className="w-full rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-2 text-xs font-bold text-slate-100"
+                                >
+                                  {state.players.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name} (#{p.jerseyNumber})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+
+                            {!directRecord ? (
+                              <div className="text-[11px] text-slate-500 text-center py-4 bg-slate-950/60 rounded-xl border border-slate-800/60">
+                                선택한 두 선수의 맞대결 기록이 아직 없습니다.
+                              </div>
+                            ) : (
+                              <div className="space-y-2">
+                                <div className="grid grid-cols-4 gap-1.5 text-center tabular-nums">
+                                  {[
+                                    { label: '타율', value: formatAvg(directRecord.avg), accent: true },
+                                    { label: 'OPS', value: formatOps(directRecord.ops), accent: true },
+                                    { label: '안타/타수', value: `${directRecord.hits}/${directRecord.ab}` },
+                                    { label: '삼진/사사구', value: `${directRecord.so}/${directRecord.bb + directRecord.hbp}` },
+                                  ].map((c) => (
+                                    <div
+                                      key={c.label}
+                                      className="bg-slate-950 border border-slate-800 rounded-xl py-2 px-1"
+                                    >
+                                      <div className="text-[9px] text-slate-400 font-bold">{c.label}</div>
+                                      <div
+                                        className={`text-sm font-black mt-0.5 ${
+                                          c.accent ? 'text-emerald-400' : 'text-slate-100'
+                                        }`}
+                                      >
+                                        {c.value}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                                <div className="bg-slate-950 border border-slate-800 rounded-xl p-2 space-y-1 max-h-36 overflow-y-auto">
+                                  <div className="text-[10px] font-bold text-slate-400">
+                                    최근 맞대결 이력 ({directRecord.logs.length}타석)
+                                  </div>
+                                  {directRecord.logs.slice(0, 12).map((lg, i) => (
+                                    <div
+                                      key={i}
+                                      className="flex items-center justify-between text-[10px] py-0.5 border-t border-slate-800/60 first:border-t-0"
+                                    >
+                                      <span className="text-slate-400 truncate pr-2">
+                                        {lg.gameLabel} · {lg.timestamp}
+                                      </span>
+                                      <span
+                                        className={`font-extrabold shrink-0 ${
+                                          ['1루타', '2루타', '3루타', '홈런'].includes(lg.result)
+                                            ? 'text-emerald-400'
+                                            : ['볼넷', '사구(몸맞는공)'].includes(lg.result)
+                                            ? 'text-sky-300'
+                                            : 'text-rose-300'
+                                        }`}
+                                      >
+                                        {lg.result}
+                                        {lg.rbi > 0 ? ` (${lg.rbi}타점)` : ''}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Compact Season Ranking Box inside Tab 5 (타율왕, 출루왕, OPS왕, 평균자책점왕, 다승왕, 이닝왕) */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -9093,13 +10168,78 @@ export default function App() {
               <p className="text-xs text-slate-400 leading-relaxed">
                 모든 선수의 누적 기록이 저장되었으며, 새 경기를 위해 보드가 1회초(0-0)로 자동 초기화되었습니다.
               </p>
-              <button
-                type="button"
-                onClick={() => setGameOverModal(null)}
-                className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-sm"
-              >
-                확인
-              </button>
+              <div className="space-y-2">
+                {gameOverModal.completedGame && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const g = gameOverModal.completedGame;
+                      setGameOverModal(null);
+                      handleOpenGameSummaryShare(g);
+                    }}
+                    className="w-full py-2.5 rounded-xl bg-slate-950 hover:bg-emerald-500/15 border border-emerald-500/50 text-emerald-300 font-extrabold text-xs flex items-center justify-center gap-1.5 transition active:scale-95"
+                  >
+                    <Share2 className="w-4 h-4" />
+                    경기 결과 요약 카드 공유 / 저장
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setGameOverModal(null)}
+                  className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-sm"
+                >
+                  확인
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Game Summary Card Share Modal */}
+        {gameSummaryShareGame && gameSummaryImageUrl && (
+          <div className="fixed inset-0 z-50 bg-slate-950/90 flex items-end sm:items-center justify-center p-3">
+            <div className="w-full max-w-[400px] bg-slate-900 border border-slate-700 rounded-2xl p-4 space-y-3 shadow-2xl max-h-[90vh] flex flex-col">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-black text-slate-50 flex items-center gap-1.5">
+                  <Trophy className="w-4 h-4 text-emerald-400" />
+                  경기 결과 요약 카드
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGameSummaryShareGame(null);
+                    setGameSummaryImageUrl('');
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-100"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto rounded-xl bg-slate-950 border border-slate-800 p-2">
+                <img
+                  src={gameSummaryImageUrl}
+                  alt="경기 결과 요약 카드"
+                  className="w-full h-auto rounded-lg"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadGameSummaryImage}
+                  className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-extrabold text-xs flex items-center justify-center gap-1.5 transition active:scale-95"
+                >
+                  <Download className="w-4 h-4" />
+                  이미지 저장
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShareGameSummaryImage}
+                  className="py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 transition active:scale-95"
+                >
+                  <Share2 className="w-4 h-4" />
+                  공유하기
+                </button>
+              </div>
             </div>
           </div>
         )}
