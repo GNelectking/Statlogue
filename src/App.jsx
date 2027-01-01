@@ -44,7 +44,7 @@ const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const AI_STATE_STORAGE_KEY = 'statlog_ai_balance_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.30';
+const APP_VERSION = 'Beta 1.9.31';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -9468,12 +9468,11 @@ export default function App() {
                         </h2>
                       </div>
                       <p className="text-xs text-slate-400 mt-0.5 leading-snug">
-                        {statPlayer.subtitle ||
-                          `주전 ${POSITION_KO[statPlayer.position]} | 도계 야구 미니게임`}
+                        {`${POSITION_KO[statPlayer.position] || statPlayer.position} | 도계 야구 미니게임`}
                       </p>
                       <div className="flex items-center gap-1.5 mt-2">
                         <span className="px-2 py-0.5 rounded-md bg-slate-800 text-emerald-300 text-[10px] font-bold">
-                          {statPlayer.position}
+                          {POSITION_KO[statPlayer.position] || statPlayer.position}
                         </span>
                         <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 text-[10px] font-bold">
                           {statPlayer.throwsBats}
