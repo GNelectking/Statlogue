@@ -43,7 +43,7 @@ const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.19';
+const APP_VERSION = 'Beta 1.9.21';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -1435,7 +1435,8 @@ export default function App() {
   const [preferredPositionsMap, setPreferredPositionsMap] = useState({}); // { [playerId]: string[] }
   const [openPrefPosPlayerId, setOpenPrefPosPlayerId] = useState(null);
   const [lockedPositionMap, setLockedPositionMap] = useState({}); // { [playerId]: 'P' | 'C' | ... | 'DH' }
-  const [prefLockMode, setPrefLockMode] = useState(false);
+  const [avoidedPositionsMap, setAvoidedPositionsMap] = useState({}); // { [playerId]: string[] }
+  const [prefSelectMode, setPrefSelectMode] = useState('prefer'); // 'prefer' | 'lock' | 'avoid'
   const [swapPosTarget, setSwapPosTarget] = useState(null); // { teamKey: 'A' | 'B', playerId: string } | null
   const [showAiShareModal, setShowAiShareModal] = useState(false);
   const [aiShareTab, setAiShareTab] = useState('matchup'); // 'matchup' | 'fieldA' | 'fieldB'
@@ -1836,6 +1837,13 @@ export default function App() {
       const next = {};
       Object.entries(prev).forEach(([pid, pos]) => {
         if (allIds.includes(pid)) next[pid] = pos;
+      });
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+    setAvoidedPositionsMap((prev) => {
+      const next = {};
+      Object.entries(prev).forEach(([pid, list]) => {
+        if (allIds.includes(pid)) next[pid] = list;
       });
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
@@ -4115,8 +4123,10 @@ export default function App() {
 
   const getAiPlayerPrefs = (p) => preferredPositionsMap[p.id] || [];
   const getAiPlayerLockedPos = (p) => lockedPositionMap[p.id] || null;
+  const getAiPlayerAvoided = (p) => avoidedPositionsMap[p.id] || [];
   const canAiPlayerStartPitch = (p) =>
-    getAiPlayerLockedPos(p) === 'P' || getAiPlayerPrefs(p).includes('P');
+    !getAiPlayerAvoided(p).includes('P') &&
+    (getAiPlayerLockedPos(p) === 'P' || getAiPlayerPrefs(p).includes('P'));
 
   const assignPositionsForAiTeam = (members) => {
     const defenseSlots = ['P', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF'];
@@ -4182,22 +4192,42 @@ export default function App() {
       }
     });
 
-    // 2) Remaining players (no prefs or all prefs already taken) — field positions only (P is already locked or unavailable)
+    // 2) Remaining players (no prefs or all prefs already taken) — field positions only, strictly respecting avoided positions (🚫 기피)
     const noPrefs = members.filter(
       (m) => getAiPlayerPrefs(m).length === 0 && !getAiPlayerLockedPos(m) && !assignedMap[m.id]
     );
-    const remaining = [...noPrefs, ...unmatchedPrefMembers];
+    // Assign players with MORE avoided positions first (most-constrained first) so everyone stays out of avoided slots
+    const remaining = [...noPrefs, ...unmatchedPrefMembers].sort((a, b) => {
+      const aa = getAiPlayerAvoided(a).length;
+      const ab = getAiPlayerAvoided(b).length;
+      if (aa !== ab) return ab - aa;
+      return getAiPlayerPower(b) - getAiPlayerPower(a);
+    });
 
     remaining.forEach((m) => {
       const hasPrefs = getAiPlayerPrefs(m).length > 0 || Boolean(getAiPlayerLockedPos(m));
+      const avoided = getAiPlayerAvoided(m);
       let chosen = null;
-      if (m.position && fielderSlots.includes(m.position) && !usedSlots.has(m.position)) {
+      if (
+        m.position &&
+        fielderSlots.includes(m.position) &&
+        !usedSlots.has(m.position) &&
+        !avoided.includes(m.position)
+      ) {
         chosen = m.position;
       } else {
-        chosen = fielderSlots.find((s) => !usedSlots.has(s)) || 'DH';
+        chosen =
+          fielderSlots.find((s) => !usedSlots.has(s) && !avoided.includes(s)) ||
+          (!avoided.includes('DH') ? 'DH' : fielderSlots.find((s) => !usedSlots.has(s)) || 'DH');
       }
       if (chosen !== 'DH') usedSlots.add(chosen);
-      assignedMap[m.id] = { pos: chosen, matched: false, hasPrefs, locked: false };
+      assignedMap[m.id] = {
+        pos: chosen,
+        matched: false,
+        hasPrefs,
+        locked: false,
+        avoidedViolated: avoided.includes(chosen),
+      };
     });
 
     const allWithPrefs = members.filter(
@@ -4205,7 +4235,8 @@ export default function App() {
     );
     const prefTotal = allWithPrefs.length;
     const prefMatched = allWithPrefs.filter((m) => assignedMap[m.id]?.matched).length;
-    return { assignedMap, prefTotal, prefMatched };
+    const avoidedViolations = members.filter((m) => assignedMap[m.id]?.avoidedViolated).length;
+    return { assignedMap, prefTotal, prefMatched, avoidedViolations };
   };
 
   const buildAiResultFromTeams = (teamAMembers, teamBMembers) => {
@@ -4221,7 +4252,11 @@ export default function App() {
         .map((m) => m.pitcherStats.era);
       const avgEra = validEras.length > 0 ? validEras.reduce((a, b) => a + b, 0) / validEras.length : 0;
       const totalPower = members.reduce((s, m) => s + getAiPlayerPower(m), 0);
-      return { members, starter, avgOps, avgEra, totalPower, assignedMap, prefTotal, prefMatched };
+      const tierCounts = { S: 0, A: 0, B: 0, C: 0 };
+      members.forEach((m) => {
+        if (tierCounts[m.tier] !== undefined) tierCounts[m.tier] += 1;
+      });
+      return { members, starter, avgOps, avgEra, totalPower, assignedMap, prefTotal, prefMatched, tierCounts };
     };
 
     const sumA = calcSummary(teamAMembers);
@@ -4289,9 +4324,16 @@ export default function App() {
     const checkMatch = (player, newPos) => {
       const prefs = getAiPlayerPrefs(player);
       const locked = getAiPlayerLockedPos(player);
+      const avoided = getAiPlayerAvoided(player);
       const hasPrefs = prefs.length > 0 || Boolean(locked);
       const matched = hasPrefs && (locked === newPos || prefs.includes(newPos));
-      return { pos: newPos, matched, hasPrefs, locked: locked === newPos };
+      return {
+        pos: newPos,
+        matched,
+        hasPrefs,
+        locked: locked === newPos,
+        avoidedViolated: avoided.includes(newPos),
+      };
     };
 
     const nextAssignedMap = {
@@ -4844,9 +4886,9 @@ export default function App() {
         const sumOther = otherTeam.reduce((acc, x) => acc + getPower(x), 0);
         const powerDiff = Math.abs(sumNext - sumOther);
 
-        // Position preference matching bonus/penalty
-        const { prefTotal, prefMatched } = assignPositionsForTeam(nextTeam);
-        const unmatchedPenalty = (prefTotal - prefMatched) * 28;
+        // Position preference matching & avoided-position penalty
+        const { prefTotal, prefMatched, avoidedViolations } = assignPositionsForTeam(nextTeam);
+        const unmatchedPenalty = (prefTotal - prefMatched) * 28 + avoidedViolations * 180;
 
         // Locked position separation: if 2 players lock the same field/battery position, strongly split them across A and B
         let lockedConflictPenalty = 0;
@@ -4972,6 +5014,125 @@ export default function App() {
             return getPower(b) - getPower(a);
           });
         [...batteryPref, ...pitchers, ...fielders].forEach((p) => assignUnit([p]));
+
+        // Stage 2: Local Search 1-for-1 Swap Optimization
+        // Optimizes 50:50 win probability + S/A/B/C tier balance + preferred position matching
+        // while strictly preserving friend groups, both-teams starter guarantee, and locked positions.
+        const totalPoolStarters = pool.filter((p) => canStartPitch(p)).length;
+        const totalPoolCatchers = pool.filter(
+          (p) => getPrefs(p).includes('C') || getAiPlayerLockedPos(p) === 'C'
+        ).length;
+        const tierWeights = { S: 1.5, A: 1.25, B: 1.0, C: 1.0 };
+
+        const evaluateBalanceCost = (arrA, arrB) => {
+          const sumA = arrA.reduce((s, m) => s + getPower(m), 0);
+          const sumB = arrB.reduce((s, m) => s + getPower(m), 0);
+          const powerDiff = Math.abs(sumA - sumB);
+
+          const resA = assignPositionsForTeam(arrA);
+          const resB = assignPositionsForTeam(arrB);
+          const unmatchedPrefs =
+            (resA.prefTotal - resA.prefMatched) + (resB.prefTotal - resB.prefMatched);
+
+          // Locked position violation penalty
+          let brokenLocks = 0;
+          arrA.forEach((m) => {
+            const lp = getAiPlayerLockedPos(m);
+            if (lp && resA.assignedMap[m.id]?.pos !== lp) brokenLocks += 1;
+          });
+          arrB.forEach((m) => {
+            const lp = getAiPlayerLockedPos(m);
+            if (lp && resB.assignedMap[m.id]?.pos !== lp) brokenLocks += 1;
+          });
+
+          // Tier distribution penalty (keep each tier S/A/B/C diff <= 1~2, and S+A combined balanced)
+          let tierPenalty = 0;
+          let highA = 0;
+          let highB = 0;
+          ['S', 'A', 'B', 'C'].forEach((t) => {
+            const cA = arrA.filter((m) => m.tier === t).length;
+            const cB = arrB.filter((m) => m.tier === t).length;
+            if (t === 'S' || t === 'A') {
+              highA += cA;
+              highB += cB;
+            }
+            const d = Math.abs(cA - cB);
+            if (d === 2) tierPenalty += 22 * tierWeights[t];
+            else if (d >= 3) tierPenalty += (75 + (d - 2) * 55) * tierWeights[t];
+          });
+          const highDiff = Math.abs(highA - highB);
+          if (highDiff >= 2) tierPenalty += (highDiff - 1) * 42;
+
+          // Catcher & bullpen distribution
+          let batterySpreadPenalty = 0;
+          if (totalPoolCatchers >= 2) {
+            const aHasC = arrA.some((m) => getPrefs(m).includes('C') || getAiPlayerLockedPos(m) === 'C');
+            const bHasC = arrB.some((m) => getPrefs(m).includes('C') || getAiPlayerLockedPos(m) === 'C');
+            if (!aHasC || !bHasC) batterySpreadPenalty += 65;
+          }
+          const bpA = arrA.filter((m) => m.pitcherEligible).length;
+          const bpB = arrB.filter((m) => m.pitcherEligible).length;
+          const bpDiff = Math.abs(bpA - bpB);
+          if (bpDiff >= 2) batterySpreadPenalty += (bpDiff - 1) * 14;
+
+          const avoidedPenalty = ((resA.avoidedViolations || 0) + (resB.avoidedViolations || 0)) * 180;
+          return (
+            powerDiff * 2.0 +
+            tierPenalty +
+            unmatchedPrefs * 18 +
+            avoidedPenalty +
+            brokenLocks * 260 +
+            batterySpreadPenalty
+          );
+        };
+
+        const bothHadStarters =
+          totalPoolStarters >= 2 &&
+          teamA.some((m) => canStartPitch(m)) &&
+          teamB.some((m) => canStartPitch(m));
+
+        let curCost = evaluateBalanceCost(teamA, teamB);
+        for (let iter = 0; iter < 40; iter += 1) {
+          let bestSwap = null;
+          let bestCost = curCost - 0.01;
+
+          for (let i = 0; i < teamA.length; i += 1) {
+            const pA = teamA[i];
+            if (groupedIds.has(pA.id)) continue;
+            for (let j = 0; j < teamB.length; j += 1) {
+              const pB = teamB[j];
+              if (groupedIds.has(pB.id)) continue;
+
+              // Virtual swap
+              teamA[i] = pB;
+              teamB[j] = pA;
+
+              // Hard check: never lose starting pitcher on either team when both had one
+              const startersOk =
+                !bothHadStarters ||
+                (teamA.some((m) => canStartPitch(m)) && teamB.some((m) => canStartPitch(m)));
+
+              if (startersOk) {
+                const candidateCost = evaluateBalanceCost(teamA, teamB);
+                if (candidateCost < bestCost) {
+                  bestCost = candidateCost;
+                  bestSwap = [i, j];
+                }
+              }
+
+              // Revert virtual swap
+              teamA[i] = pA;
+              teamB[j] = pB;
+            }
+          }
+
+          if (!bestSwap) break;
+          const [bi, bj] = bestSwap;
+          const tmp = teamA[bi];
+          teamA[bi] = teamB[bj];
+          teamB[bj] = tmp;
+          curCost = bestCost;
+        }
       } else {
         // Weighted random draft: place starter-containing friend groups first, then guarantee 1 starter per team
         const starterGroups = activeGroupUnits
@@ -7137,8 +7298,9 @@ export default function App() {
                         setSelectedAttendees([]);
                         setPreferredPositionsMap({});
                         setLockedPositionMap({});
+                        setAvoidedPositionsMap({});
                         setOpenPrefPosPlayerId(null);
-                        setPrefLockMode(false);
+                        setPrefSelectMode('prefer');
                         setSwapPosTarget(null);
                         setFriendGroups([]);
                         setDraftGroupMemberIds([]);
@@ -7197,6 +7359,7 @@ export default function App() {
                         const checked = selectedAttendees.includes(p.id);
                         const prefs = preferredPositionsMap[p.id] || [];
                         const lockedPos = lockedPositionMap[p.id] || null;
+                        const avoided = avoidedPositionsMap[p.id] || [];
                         const isPrefOpen = openPrefPosPlayerId === p.id;
                         return (
                           <div
@@ -7236,14 +7399,19 @@ export default function App() {
                                   <div className="text-[10px] text-slate-400 truncate">
                                     {p.position} · 티어 {p.tier} · OPS {formatOps(p.batterStats.ops)}
                                   </div>
-                                  {(lockedPos || prefs.length > 0) && (
-                                    <div className="text-[10px] font-bold truncate mt-0.5 flex items-center gap-1.5 flex-wrap">
+                                  {(lockedPos || prefs.length > 0 || avoided.length > 0) && (
+                                    <div className="text-[10px] font-bold mt-0.5 flex items-center gap-1.5 flex-wrap">
                                       {lockedPos && (
                                         <span className="text-amber-300">🔒 고정: {lockedPos}</span>
                                       )}
                                       {prefs.filter((c) => c !== lockedPos).length > 0 && (
                                         <span className="text-sky-300">
                                           희망: {prefs.filter((c) => c !== lockedPos).join(' · ')}
+                                        </span>
+                                      )}
+                                      {avoided.length > 0 && (
+                                        <span className="text-rose-400">
+                                          🚫 기피: {avoided.join(' · ')}
                                         </span>
                                       )}
                                     </div>
@@ -7273,7 +7441,7 @@ export default function App() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setPrefLockMode(false);
+                                    setPrefSelectMode('prefer');
                                     setOpenPrefPosPlayerId((prev) => (prev === p.id ? null : p.id));
                                   }}
                                   className={`px-1.5 py-1 rounded-lg text-[10px] font-bold border shrink-0 transition ${
@@ -7283,13 +7451,17 @@ export default function App() {
                                       ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
                                       : prefs.length > 0
                                       ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                                      : avoided.length > 0
+                                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
                                       : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
                                   }`}
                                 >
                                   {lockedPos
-                                    ? `🔒${lockedPos}${prefs.length > 1 ? `+${prefs.length - 1}` : ''}`
+                                    ? `🔒${lockedPos}${avoided.length > 0 ? `·🚫${avoided.length}` : prefs.length > 1 ? `+${prefs.length - 1}` : ''}`
                                     : prefs.length > 0
-                                    ? `희망(${prefs.length})`
+                                    ? `희망(${prefs.length})${avoided.length > 0 ? `·🚫${avoided.length}` : ''}`
+                                    : avoided.length > 0
+                                    ? `🚫기피(${avoided.length})`
                                     : '희망 보직'}
                                 </button>
                                 <button
@@ -7303,6 +7475,11 @@ export default function App() {
                                       return next;
                                     });
                                     setLockedPositionMap((prev) => {
+                                      const next = { ...prev };
+                                      delete next[p.id];
+                                      return next;
+                                    });
+                                    setAvoidedPositionsMap((prev) => {
                                       const next = { ...prev };
                                       delete next[p.id];
                                       return next;
@@ -7327,7 +7504,35 @@ export default function App() {
 
                             {isPrefOpen && (() => {
                               const handleTapPos = (code) => {
-                                if (prefLockMode) {
+                                if (prefSelectMode === 'avoid') {
+                                  const alreadyAvoided = avoided.includes(code);
+                                  setAvoidedPositionsMap((prev) => {
+                                    const cur = prev[p.id] || [];
+                                    const nextList = alreadyAvoided
+                                      ? cur.filter((c) => c !== code)
+                                      : [...cur, code];
+                                    return { ...prev, [p.id]: nextList };
+                                  });
+                                  if (!alreadyAvoided) {
+                                    // Remove from preferred & locked to prevent contradiction
+                                    setPreferredPositionsMap((prev) => {
+                                      const cur = prev[p.id] || [];
+                                      return cur.includes(code)
+                                        ? { ...prev, [p.id]: cur.filter((c) => c !== code) }
+                                        : prev;
+                                    });
+                                    if (lockedPos === code) {
+                                      setLockedPositionMap((prev) => {
+                                        const next = { ...prev };
+                                        delete next[p.id];
+                                        return next;
+                                      });
+                                    }
+                                  }
+                                  return;
+                                }
+
+                                if (prefSelectMode === 'lock') {
                                   const isCurrentlyLocked = lockedPos === code;
                                   setLockedPositionMap((prev) => {
                                     const next = { ...prev };
@@ -7340,9 +7545,17 @@ export default function App() {
                                       const cur = prev[p.id] || [];
                                       return cur.includes(code) ? prev : { ...prev, [p.id]: [...cur, code] };
                                     });
+                                    setAvoidedPositionsMap((prev) => {
+                                      const cur = prev[p.id] || [];
+                                      return cur.includes(code)
+                                        ? { ...prev, [p.id]: cur.filter((c) => c !== code) }
+                                        : prev;
+                                    });
                                   }
                                   return;
                                 }
+
+                                // Default: 'prefer' mode
                                 const alreadyIn = prefs.includes(code);
                                 setPreferredPositionsMap((prev) => {
                                   const cur = prev[p.id] || [];
@@ -7351,7 +7564,14 @@ export default function App() {
                                     : [...cur, code];
                                   return { ...prev, [p.id]: nextList };
                                 });
-                                if (alreadyIn && lockedPos === code) {
+                                if (!alreadyIn) {
+                                  setAvoidedPositionsMap((prev) => {
+                                    const cur = prev[p.id] || [];
+                                    return cur.includes(code)
+                                      ? { ...prev, [p.id]: cur.filter((c) => c !== code) }
+                                      : prev;
+                                  });
+                                } else if (lockedPos === code) {
                                   setLockedPositionMap((prev) => {
                                     const next = { ...prev };
                                     delete next[p.id];
@@ -7363,20 +7583,44 @@ export default function App() {
                               return (
                                 <div className="px-2.5 pb-2.5 pt-1.5 border-t border-slate-800/80 space-y-2">
                                   <div className="flex items-center justify-between gap-1 text-[10px]">
-                                    <button
-                                      type="button"
-                                      onClick={() => setPrefLockMode((v) => !v)}
-                                      className={`px-2 py-0.5 rounded-md border font-extrabold flex items-center gap-1 transition ${
-                                        prefLockMode
-                                          ? 'bg-amber-400 text-slate-950 border-amber-300'
-                                          : 'bg-slate-900 text-amber-300 border-amber-500/40 hover:bg-amber-500/15'
-                                      }`}
-                                    >
-                                      <Lock className="w-2.5 h-2.5" />
-                                      {prefLockMode ? '고정 모드 ON (보직 클릭)' : '필수 고정 지정'}
-                                    </button>
-                                    <div className="flex items-center gap-2">
-                                      {(prefs.length > 0 || lockedPos) && (
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => setPrefSelectMode('prefer')}
+                                        className={`px-2 py-0.5 rounded-md border font-extrabold transition ${
+                                          prefSelectMode === 'prefer'
+                                            ? 'bg-sky-500 text-slate-950 border-sky-400'
+                                            : 'bg-slate-900 text-sky-300 border-sky-500/40'
+                                        }`}
+                                      >
+                                        희망
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setPrefSelectMode('lock')}
+                                        className={`px-2 py-0.5 rounded-md border font-extrabold flex items-center gap-0.5 transition ${
+                                          prefSelectMode === 'lock'
+                                            ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                            : 'bg-slate-900 text-amber-300 border-amber-500/40'
+                                        }`}
+                                      >
+                                        <Lock className="w-2.5 h-2.5" />
+                                        고정
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setPrefSelectMode('avoid')}
+                                        className={`px-2 py-0.5 rounded-md border font-extrabold transition ${
+                                          prefSelectMode === 'avoid'
+                                            ? 'bg-rose-500 text-white border-rose-400'
+                                            : 'bg-slate-900 text-rose-300 border-rose-500/40'
+                                        }`}
+                                      >
+                                        🚫 기피
+                                      </button>
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      {(prefs.length > 0 || lockedPos || avoided.length > 0) && (
                                         <button
                                           type="button"
                                           onClick={() => {
@@ -7390,6 +7634,11 @@ export default function App() {
                                               delete next[p.id];
                                               return next;
                                             });
+                                            setAvoidedPositionsMap((prev) => {
+                                              const next = { ...prev };
+                                              delete next[p.id];
+                                              return next;
+                                            });
                                           }}
                                           className="text-rose-400 hover:text-rose-300 font-bold"
                                         >
@@ -7399,7 +7648,7 @@ export default function App() {
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          setPrefLockMode(false);
+                                          setPrefSelectMode('prefer');
                                           setOpenPrefPosPlayerId(null);
                                         }}
                                         className="text-emerald-400 hover:text-emerald-300 font-bold"
@@ -7415,6 +7664,7 @@ export default function App() {
                                         { code: 'DH', label: '지타', title: '지명타자 (DH)' },
                                       ].map((halfObj) => {
                                         const isLocked = lockedPos === halfObj.code;
+                                        const isAvoided = avoided.includes(halfObj.code);
                                         const active = prefs.includes(halfObj.code);
                                         return (
                                           <button
@@ -7423,20 +7673,23 @@ export default function App() {
                                             title={halfObj.title}
                                             onClick={() => handleTapPos(halfObj.code)}
                                             className={`py-1.5 px-1 rounded-lg text-[10px] font-extrabold border transition whitespace-nowrap ${
-                                              isLocked
+                                              isAvoided
+                                                ? 'bg-rose-500/25 text-rose-200 border-rose-400/70 line-through'
+                                                : isLocked
                                                 ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-sm'
                                                 : active
                                                 ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
                                                 : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
                                             }`}
                                           >
-                                            {isLocked ? `🔒${halfObj.label}` : halfObj.label}
+                                            {isAvoided ? `✕${halfObj.label}` : isLocked ? `🔒${halfObj.label}` : halfObj.label}
                                           </button>
                                         );
                                       })}
                                     </div>
                                     {PREFERRED_DEFENSE_POSITIONS.filter((posObj) => posObj.code !== 'P').map((posObj) => {
                                       const isLocked = lockedPos === posObj.code;
+                                      const isAvoided = avoided.includes(posObj.code);
                                       const active = prefs.includes(posObj.code);
                                       return (
                                         <button
@@ -7444,14 +7697,16 @@ export default function App() {
                                           type="button"
                                           onClick={() => handleTapPos(posObj.code)}
                                           className={`py-1.5 px-1.5 rounded-lg text-[10px] font-extrabold border transition ${
-                                            isLocked
+                                            isAvoided
+                                              ? 'bg-rose-500/25 text-rose-200 border-rose-400/70 line-through'
+                                              : isLocked
                                               ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-sm'
                                               : active
                                               ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-sm'
                                               : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
                                           }`}
                                         >
-                                          {isLocked ? `🔒 ${posObj.label}` : posObj.label}
+                                          {isAvoided ? `✕ ${posObj.label}` : isLocked ? `🔒 ${posObj.label}` : posObj.label}
                                         </button>
                                       );
                                     })}
@@ -7703,6 +7958,17 @@ export default function App() {
                           <div className="text-slate-400">
                             평균 ERA <strong className="text-slate-200">{formatDec2(data.avgEra)}</strong>
                           </div>
+                          {data.tierCounts && (
+                            <div className="text-[10px] text-slate-400">
+                              티어{' '}
+                              <span className="text-slate-200 font-bold">
+                                {['S', 'A', 'B', 'C']
+                                  .filter((t) => data.tierCounts[t] > 0)
+                                  .map((t) => `${t}${data.tierCounts[t]}`)
+                                  .join('·')}
+                              </span>
+                            </div>
+                          )}
                           {data.prefTotal > 0 && (
                             <div className="text-sky-300 font-bold">
                               희망 보직 반영 {data.prefMatched}/{data.prefTotal}명
@@ -7739,6 +8005,8 @@ export default function App() {
                                     className={`text-[10px] font-bold px-1.5 py-0.5 rounded transition ${
                                       isSwapSelected
                                         ? 'bg-sky-400 text-slate-950 ring-2 ring-sky-300'
+                                        : info?.avoidedViolated
+                                        ? 'bg-rose-500/25 text-rose-300 border border-rose-400/60'
                                         : info?.locked
                                         ? 'bg-amber-400/25 text-amber-300 border border-amber-400/50'
                                         : info?.hasPrefs && info?.matched
@@ -7748,7 +8016,7 @@ export default function App() {
                                         : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
                                     }`}
                                   >
-                                    {info?.locked ? `🔒${dispPos}` : dispPos}
+                                    {info?.avoidedViolated ? `🚫${dispPos}` : info?.locked ? `🔒${dispPos}` : dispPos}
                                   </button>
                                   <button
                                     type="button"
