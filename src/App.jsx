@@ -41,9 +41,10 @@ import {
 
 const STORAGE_KEY = 'amateur_baseball_db_v3';
 const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
+const AI_STATE_STORAGE_KEY = 'statlog_ai_balance_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.21';
+const APP_VERSION = 'Beta 1.9.25';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -1422,26 +1423,59 @@ export default function App() {
   const [re24TestResult, setRe24TestResult] = useState(() => runSampleMultiChangeRE24Test());
   const [decisionTests, setDecisionTests] = useState(() => runPitcherDecisionUnitTests());
 
-  // Tab 3 AI Balance states
-  const [aiPoolPlayerIds, setAiPoolPlayerIds] = useState([]);
-  const [selectedAttendees, setSelectedAttendees] = useState([]);
-  const [friendGroups, setFriendGroups] = useState([]); // [{ id, label, memberIds: [] }]
+  // Tab 3 AI Balance states (persisted to localStorage so reload never loses teams/settings)
+  const initialAiDraftRef = useRef(null);
+  if (initialAiDraftRef.current === null) {
+    try {
+      const rawAi =
+        typeof window !== 'undefined' ? window.localStorage.getItem(AI_STATE_STORAGE_KEY) : null;
+      initialAiDraftRef.current = rawAi ? JSON.parse(rawAi) : {};
+    } catch {
+      initialAiDraftRef.current = {};
+    }
+  }
+  const savedAiDraft = initialAiDraftRef.current || {};
+  const pendingAiSnapshotRef = useRef(savedAiDraft.aiResultSnapshot || null);
+
+  const [aiPoolPlayerIds, setAiPoolPlayerIds] = useState(() =>
+    Array.isArray(savedAiDraft.aiPoolPlayerIds) ? savedAiDraft.aiPoolPlayerIds : []
+  );
+  const [selectedAttendees, setSelectedAttendees] = useState(() =>
+    Array.isArray(savedAiDraft.selectedAttendees) ? savedAiDraft.selectedAttendees : []
+  );
+  const [friendGroups, setFriendGroups] = useState(() =>
+    Array.isArray(savedAiDraft.friendGroups) ? savedAiDraft.friendGroups : []
+  ); // [{ id, label, memberIds: [] }]
   const [isCreatingGroup, setIsCreatingGroup] = useState(false);
   const [draftGroupMemberIds, setDraftGroupMemberIds] = useState([]);
   const [showAddFromAllModal, setShowAddFromAllModal] = useState(false);
   const [modalPickPlayerIds, setModalPickPlayerIds] = useState([]);
   const [aiModalSearch, setAiModalSearch] = useState('');
   const [aiModalTeamFilter, setAiModalTeamFilter] = useState('all');
-  const [preferredPositionsMap, setPreferredPositionsMap] = useState({}); // { [playerId]: string[] }
+  const [preferredPositionsMap, setPreferredPositionsMap] = useState(() =>
+    savedAiDraft.preferredPositionsMap && typeof savedAiDraft.preferredPositionsMap === 'object'
+      ? savedAiDraft.preferredPositionsMap
+      : {}
+  ); // { [playerId]: string[] }
   const [openPrefPosPlayerId, setOpenPrefPosPlayerId] = useState(null);
-  const [lockedPositionMap, setLockedPositionMap] = useState({}); // { [playerId]: 'P' | 'C' | ... | 'DH' }
-  const [avoidedPositionsMap, setAvoidedPositionsMap] = useState({}); // { [playerId]: string[] }
+  const [lockedPositionMap, setLockedPositionMap] = useState(() =>
+    savedAiDraft.lockedPositionMap && typeof savedAiDraft.lockedPositionMap === 'object'
+      ? savedAiDraft.lockedPositionMap
+      : {}
+  ); // { [playerId]: 'P' | 'C' | ... | 'DH' }
+  const [avoidedPositionsMap, setAvoidedPositionsMap] = useState(() =>
+    savedAiDraft.avoidedPositionsMap && typeof savedAiDraft.avoidedPositionsMap === 'object'
+      ? savedAiDraft.avoidedPositionsMap
+      : {}
+  ); // { [playerId]: string[] }
   const [prefSelectMode, setPrefSelectMode] = useState('prefer'); // 'prefer' | 'lock' | 'avoid'
   const [swapPosTarget, setSwapPosTarget] = useState(null); // { teamKey: 'A' | 'B', playerId: string } | null
   const [showAiShareModal, setShowAiShareModal] = useState(false);
   const [aiShareTab, setAiShareTab] = useState('matchup'); // 'matchup' | 'fieldA' | 'fieldB'
   const [aiSharePreviews, setAiSharePreviews] = useState({ matchup: '', fieldA: '', fieldB: '' });
-  const [aiMode, setAiMode] = useState('balanced'); // 'balanced' | 'weighted'
+  const [aiMode, setAiMode] = useState(() =>
+    savedAiDraft.aiMode === 'weighted' ? 'weighted' : 'balanced'
+  ); // 'balanced' | 'weighted'
   const [isShuffling, setIsShuffling] = useState(false);
   const [aiResult, setAiResult] = useState(null);
 
@@ -1830,6 +1864,7 @@ export default function App() {
 
   // Keep AI pool and attendees synced with existing players (start empty until user adds players)
   useEffect(() => {
+    if (state.players.length === 0) return;
     const allIds = state.players.map((p) => p.id);
     setAiPoolPlayerIds((prev) => prev.filter((id) => allIds.includes(id)));
     setSelectedAttendees((prev) => prev.filter((id) => allIds.includes(id)));
@@ -4252,9 +4287,10 @@ export default function App() {
         .map((m) => m.pitcherStats.era);
       const avgEra = validEras.length > 0 ? validEras.reduce((a, b) => a + b, 0) / validEras.length : 0;
       const totalPower = members.reduce((s, m) => s + getAiPlayerPower(m), 0);
-      const tierCounts = { S: 0, A: 0, B: 0, C: 0 };
+      const tierCounts = { S: 0, A: 0, B: 0, C: 0, rookie: 0 };
       members.forEach((m) => {
-        if (tierCounts[m.tier] !== undefined) tierCounts[m.tier] += 1;
+        if (m.isRookie) tierCounts.rookie += 1;
+        else if (tierCounts[m.tier] !== undefined) tierCounts[m.tier] += 1;
       });
       return { members, starter, avgOps, avgEra, totalPower, assignedMap, prefTotal, prefMatched, tierCounts };
     };
@@ -4265,6 +4301,136 @@ export default function App() {
     const probA = totalP > 0 ? Number(((sumA.totalPower / totalP) * 100).toFixed(1)) : 50.0;
     const probB = Number((100 - probA).toFixed(1));
     return { teamA: sumA, teamB: sumB, probA, probB };
+  };
+
+  // Hydrate saved AI result snapshot once state.players is available (survives page refresh)
+  useEffect(() => {
+    const snap = pendingAiSnapshotRef.current;
+    if (!snap || aiResult || state.players.length === 0) return;
+    const pMap = {};
+    state.players.forEach((p) => {
+      pMap[p.id] = p;
+    });
+    const membersA = (snap.teamAIds || []).map((id) => pMap[id]).filter(Boolean);
+    const membersB = (snap.teamBIds || []).map((id) => pMap[id]).filter(Boolean);
+    if (membersA.length > 0 || membersB.length > 0) {
+      const rebuilt = buildAiResultFromTeams(membersA, membersB);
+      const overlayCustomMap = (teamObj, savedMap) => {
+        if (!savedMap || typeof savedMap !== 'object') return teamObj;
+        const mergedMap = { ...teamObj.assignedMap };
+        teamObj.members.forEach((m) => {
+          if (savedMap[m.id] && savedMap[m.id].pos) {
+            mergedMap[m.id] = savedMap[m.id];
+          }
+        });
+        const allWithPrefs = teamObj.members.filter(
+          (m) => getAiPlayerPrefs(m).length > 0 || Boolean(getAiPlayerLockedPos(m))
+        );
+        const prefMatched = allWithPrefs.filter((m) => mergedMap[m.id]?.matched).length;
+        const starter = teamObj.members.find((m) => mergedMap[m.id]?.pos === 'P') || null;
+        return {
+          ...teamObj,
+          assignedMap: mergedMap,
+          prefTotal: allWithPrefs.length,
+          prefMatched,
+          starter,
+        };
+      };
+      setAiResult({
+        ...rebuilt,
+        teamA: overlayCustomMap(rebuilt.teamA, snap.assignedMapA),
+        teamB: overlayCustomMap(rebuilt.teamB, snap.assignedMapB),
+      });
+      pendingAiSnapshotRef.current = null;
+    }
+  }, [state.players, aiResult]);
+
+  // Persist AI balancing pool, preferences, locks, avoids, and generated team result to localStorage
+  useEffect(() => {
+    try {
+      if (typeof window === 'undefined') return;
+      const aiResultSnapshot = aiResult
+        ? {
+            teamAIds: aiResult.teamA.members.map((m) => m.id),
+            teamBIds: aiResult.teamB.members.map((m) => m.id),
+            assignedMapA: aiResult.teamA.assignedMap || {},
+            assignedMapB: aiResult.teamB.assignedMap || {},
+          }
+        : pendingAiSnapshotRef.current;
+      window.localStorage.setItem(
+        AI_STATE_STORAGE_KEY,
+        JSON.stringify({
+          aiPoolPlayerIds,
+          selectedAttendees,
+          friendGroups,
+          preferredPositionsMap,
+          lockedPositionMap,
+          avoidedPositionsMap,
+          aiMode,
+          aiResultSnapshot,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    aiPoolPlayerIds,
+    selectedAttendees,
+    friendGroups,
+    preferredPositionsMap,
+    lockedPositionMap,
+    avoidedPositionsMap,
+    aiMode,
+    aiResult,
+  ]);
+
+  // Apply finalized AI teams directly into Tab 1 Lineup Editor (우리팀/상대팀 타순 + 선발 + 배정 수비 포지션)
+  const applyAiLineupToEditor = (result) => {
+    if (!result) return;
+    const teamAIds = result.teamA.members.map((m) => m.id);
+    const teamBIds = result.teamB.members.map((m) => m.id);
+    const starterA = result.teamA.starter?.id || teamAIds[0] || '';
+    const starterB = result.teamB.starter?.id || teamBIds[0] || '';
+    const posMapA = result.teamA.assignedMap || {};
+    const posMapB = result.teamB.assignedMap || {};
+
+    setState((prev) => {
+      const updatedPlayers = prev.players.map((p) => {
+        if (teamAIds.includes(p.id)) {
+          const assignedPos = posMapA[p.id]?.pos || p.position;
+          return { ...p, team: 'our', position: assignedPos };
+        }
+        if (teamBIds.includes(p.id)) {
+          const assignedPos = posMapB[p.id]?.pos || p.position;
+          return { ...p, team: 'opponent', position: assignedPos };
+        }
+        return p;
+      });
+      const nowTs = Date.now();
+      const newOurLineup = teamAIds.slice(0, 12).map((id, i) => ({
+        slotId: `our_${nowTs}_${i}`,
+        playerId: id,
+        originalPlayerId: null,
+      }));
+      const newOppLineup = teamBIds.slice(0, 12).map((id, i) => ({
+        slotId: `opp_${nowTs}_${i}`,
+        playerId: id,
+        originalPlayerId: null,
+      }));
+      return {
+        ...prev,
+        players: updatedPlayers,
+        ourLineup: newOurLineup.length ? newOurLineup : prev.ourLineup,
+        opponentLineup: newOppLineup.length ? newOppLineup : prev.opponentLineup,
+        ourDedicatedPitcherId: starterA,
+        oppDedicatedPitcherId: starterB,
+        ourCurrentPitcherId: starterA,
+        oppCurrentPitcherId: starterB,
+        activePitcherId: prev.isBottom ? starterA : starterB,
+        ourBatterIndex: 0,
+        oppBatterIndex: 0,
+      };
+    });
   };
 
   // Manual swap/move player between AI Team A and Team B with live win-prob & position recalculation
@@ -4523,9 +4689,10 @@ export default function App() {
         ctx.font = `800 22px ${fontSans}`;
         ctx.fillText(`${idx + 1}.`, x + 38, ry + 36);
 
+        const tierTag = m.isRookie ? '신입' : m.tier;
         ctx.fillStyle = '#f1f5f9';
-        ctx.font = `800 25px ${fontSans}`;
-        const nameText = truncateCanvasText(ctx, m.name, colW - 210);
+        ctx.font = `800 24px ${fontSans}`;
+        const nameText = truncateCanvasText(ctx, `${m.name} (${tierTag})`, colW - 210);
         ctx.fillText(nameText, x + 82, ry + 37);
 
         const info = data.assignedMap?.[m.id];
@@ -4787,6 +4954,7 @@ export default function App() {
 
   const openAiSharePreviewModal = () => {
     if (!aiResult) return;
+    applyAiLineupToEditor(aiResult);
     const matchup = generateAiMatchupDataUrl(aiResult);
     const fieldA = generateFieldLineupDataUrl('A팀', aiResult.teamA, '#6ee7b7');
     const fieldB = generateFieldLineupDataUrl('B팀', aiResult.teamB, '#38bdf8');
@@ -4812,6 +4980,7 @@ export default function App() {
   };
 
   const handleShareAllAiImages = async () => {
+    if (aiResult) applyAiLineupToEditor(aiResult);
     const today = new Date().toISOString().slice(0, 10);
     const entries = [
       { url: aiSharePreviews.matchup, name: `스탯로그_라인업_${today}.png` },
@@ -4832,7 +5001,7 @@ export default function App() {
           text: `A팀(${aiResult?.probA ?? 50}%) vs B팀(${aiResult?.probB ?? 50}%) 라인업 및 수비 배치표`,
           files,
         });
-        showToast('라인업과 수비 표지 3장을 공유했습니다!', 'emerald');
+        showToast('표지 3장 공유 & 라인업 편집에 자동 반영되었습니다!', 'emerald');
         return;
       }
     } catch (err) {
@@ -4843,7 +5012,74 @@ export default function App() {
     entries.forEach((e, idx) => {
       setTimeout(() => triggerDownloadDataUrl(e.url, e.name), idx * 220);
     });
-    showToast('라인업 + A/B팀 수비 표지 3장을 PNG로 저장했습니다!', 'emerald');
+    showToast('표지 3장 저장 & 라인업 편집에 자동 반영되었습니다!', 'emerald');
+  };
+
+  // Tab 3: Reset only AI team result (keep attendees & position preferences)
+  const handleResetAiResult = () => {
+    pendingAiSnapshotRef.current = null;
+    setAiResult(null);
+    setSwapPosTarget(null);
+    showToast('AI 팀 배정 결과를 초기화했습니다 (명단·보직 설정 유지)', 'emerald');
+  };
+
+  // Tab 3: Save current preferred & avoided positions onto each player's profile (persisted in DB)
+  const handleSaveAiPositionsToPlayers = () => {
+    if (aiPoolPlayerIds.length === 0) {
+      showToast('저장할 출석 선수가 없습니다', 'rose');
+      return;
+    }
+    const poolSet = new Set(aiPoolPlayerIds);
+    let configuredCount = 0;
+    aiPoolPlayerIds.forEach((id) => {
+      const prefs = preferredPositionsMap[id] || [];
+      const avoids = avoidedPositionsMap[id] || [];
+      if (prefs.length > 0 || avoids.length > 0) configuredCount += 1;
+    });
+    setState((prev) => ({
+      ...prev,
+      players: prev.players.map((p) => {
+        if (!poolSet.has(p.id)) return p;
+        return {
+          ...p,
+          savedPreferredPositions: [...(preferredPositionsMap[p.id] || [])],
+          savedAvoidedPositions: [...(avoidedPositionsMap[p.id] || [])],
+        };
+      }),
+    }));
+    showToast(
+      `출석 선수 ${aiPoolPlayerIds.length}명의 희망·기피 보직을 기본값으로 저장했습니다 (${configuredCount}명 설정됨)`,
+      'emerald'
+    );
+  };
+
+  // Tab 3: Load saved preferred & avoided positions from each player's profile (keeps game-day locks untouched)
+  const handleLoadSavedAiPositions = () => {
+    if (aiPoolPlayerIds.length === 0) {
+      showToast('불러올 출석 선수가 없습니다', 'rose');
+      return;
+    }
+    const poolSet = new Set(aiPoolPlayerIds);
+    const nextPrefs = { ...preferredPositionsMap };
+    const nextAvoids = { ...avoidedPositionsMap };
+    let loadedCount = 0;
+    state.players.forEach((p) => {
+      if (!poolSet.has(p.id)) return;
+      const sp = Array.isArray(p.savedPreferredPositions) ? p.savedPreferredPositions : [];
+      const sa = Array.isArray(p.savedAvoidedPositions) ? p.savedAvoidedPositions : [];
+      if (sp.length > 0 || sa.length > 0) {
+        nextPrefs[p.id] = [...sp];
+        nextAvoids[p.id] = [...sa];
+        loadedCount += 1;
+      }
+    });
+    if (loadedCount === 0) {
+      showToast('저장된 기본 보직이 있는 선수가 없습니다. 먼저 보직을 설정 후 저장하세요', 'amber');
+      return;
+    }
+    setPreferredPositionsMap(nextPrefs);
+    setAvoidedPositionsMap(nextAvoids);
+    showToast(`${loadedCount}명의 저장된 희망·기피 보직을 불러왔습니다`, 'emerald');
   };
 
   // Tab 3: AI Team Generator
@@ -5050,8 +5286,8 @@ export default function App() {
           let highA = 0;
           let highB = 0;
           ['S', 'A', 'B', 'C'].forEach((t) => {
-            const cA = arrA.filter((m) => m.tier === t).length;
-            const cB = arrB.filter((m) => m.tier === t).length;
+            const cA = arrA.filter((m) => !m.isRookie && m.tier === t).length;
+            const cB = arrB.filter((m) => !m.isRookie && m.tier === t).length;
             if (t === 'S' || t === 'A') {
               highA += cA;
               highB += cB;
@@ -5060,6 +5296,11 @@ export default function App() {
             if (d === 2) tierPenalty += 22 * tierWeights[t];
             else if (d >= 3) tierPenalty += (75 + (d - 2) * 55) * tierWeights[t];
           });
+          const rookieDiff = Math.abs(
+            arrA.filter((m) => m.isRookie).length - arrB.filter((m) => m.isRookie).length
+          );
+          if (rookieDiff === 2) tierPenalty += 24;
+          else if (rookieDiff >= 3) tierPenalty += 75 + (rookieDiff - 2) * 50;
           const highDiff = Math.abs(highA - highB);
           if (highDiff >= 2) tierPenalty += (highDiff - 1) * 42;
 
@@ -7290,28 +7531,44 @@ export default function App() {
                       출석 선수와 투수 가능 여부를 체크하세요 ({selectedAttendees.length}명 선택)
                     </p>
                   </div>
-                  {aiPoolPlayerIds.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAiPoolPlayerIds([]);
-                        setSelectedAttendees([]);
-                        setPreferredPositionsMap({});
-                        setLockedPositionMap({});
-                        setAvoidedPositionsMap({});
-                        setOpenPrefPosPlayerId(null);
-                        setPrefSelectMode('prefer');
-                        setSwapPosTarget(null);
-                        setFriendGroups([]);
-                        setDraftGroupMemberIds([]);
-                        setIsCreatingGroup(false);
-                        setAiResult(null);
-                        showToast('AI 팀 밸런싱 선수 목록을 비웠습니다', 'emerald');
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-rose-500/15 border border-slate-700 hover:border-rose-500/40 text-slate-400 hover:text-rose-300 text-[11px] font-bold shrink-0 transition"
-                    >
-                      전체 비우기
-                    </button>
+                  {(aiPoolPlayerIds.length > 0 || aiResult) && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {aiResult && (
+                        <button
+                          type="button"
+                          onClick={handleResetAiResult}
+                          className="px-2 py-1 rounded-lg bg-slate-950 hover:bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-bold flex items-center gap-1 transition"
+                          title="배정된 A팀/B팀 결과만 초기화합니다"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          결과 초기화
+                        </button>
+                      )}
+                      {aiPoolPlayerIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAiPoolPlayerIds([]);
+                            setSelectedAttendees([]);
+                            setPreferredPositionsMap({});
+                            setLockedPositionMap({});
+                            setAvoidedPositionsMap({});
+                            setOpenPrefPosPlayerId(null);
+                            setPrefSelectMode('prefer');
+                            setSwapPosTarget(null);
+                            setFriendGroups([]);
+                            setDraftGroupMemberIds([]);
+                            setIsCreatingGroup(false);
+                            pendingAiSnapshotRef.current = null;
+                            setAiResult(null);
+                            showToast('AI 팀 밸런싱 선수 목록을 비웠습니다', 'emerald');
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-rose-500/15 border border-slate-700 hover:border-rose-500/40 text-slate-400 hover:text-rose-300 text-[11px] font-bold transition"
+                        >
+                          전체 비우기
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
 
@@ -7340,6 +7597,40 @@ export default function App() {
                     가중치 랜덤 드래프트
                   </button>
                 </div>
+
+                {/* Saved Default Positions Bar (Method 1) */}
+                {aiPoolPlayerIds.length > 0 && (() => {
+                  const savedDefaultsCount = state.players.filter(
+                    (p) =>
+                      aiPoolPlayerIds.includes(p.id) &&
+                      ((Array.isArray(p.savedPreferredPositions) && p.savedPreferredPositions.length > 0) ||
+                        (Array.isArray(p.savedAvoidedPositions) && p.savedAvoidedPositions.length > 0))
+                  ).length;
+                  return (
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleSaveAiPositionsToPlayers}
+                        className="py-1.5 px-2 rounded-xl bg-slate-950 hover:bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[11px] font-extrabold flex items-center justify-center gap-1 transition active:scale-95"
+                        title="현재 설정한 희망·기피 보직을 각 선수 프로필의 기본값으로 저장합니다"
+                      >
+                        <Database className="w-3.5 h-3.5 shrink-0" />
+                        <span>보직 기본값 저장</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleLoadSavedAiPositions}
+                        className="py-1.5 px-2 rounded-xl bg-slate-950 hover:bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-extrabold flex items-center justify-center gap-1 transition active:scale-95"
+                        title="선수 프로필에 저장된 기본 희망·기피 보직을 한 번에 불러옵니다"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          저장된 보직 불러오기{savedDefaultsCount > 0 ? ` (${savedDefaultsCount})` : ''}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })()}
 
                 {/* Attendee & Pitcher List */}
                 {aiPoolPlayerIds.length === 0 ? (
@@ -7962,10 +8253,12 @@ export default function App() {
                             <div className="text-[10px] text-slate-400">
                               티어{' '}
                               <span className="text-slate-200 font-bold">
-                                {['S', 'A', 'B', 'C']
-                                  .filter((t) => data.tierCounts[t] > 0)
-                                  .map((t) => `${t}${data.tierCounts[t]}`)
-                                  .join('·')}
+                                {[
+                                  ...['S', 'A', 'B', 'C']
+                                    .filter((t) => data.tierCounts[t] > 0)
+                                    .map((t) => `${t}${data.tierCounts[t]}`),
+                                  ...(data.tierCounts.rookie > 0 ? [`신입${data.tierCounts.rookie}`] : []),
+                                ].join('·')}
                               </span>
                             </div>
                           )}
@@ -7993,8 +8286,23 @@ export default function App() {
                                   className="flex items-center gap-1 min-w-0 flex-1 text-left py-0.5 hover:text-emerald-300 transition active:scale-[0.98]"
                                 >
                                   <span className="truncate text-slate-200">
-                                    <span className="text-slate-500 mr-1">{idx + 1}.</span>
+                                    <span className="text-slate-500 mr-0.5">{idx + 1}.</span>
                                     {m.name}
+                                  </span>
+                                  <span
+                                    className={`text-[9px] font-black px-1 py-0.5 rounded shrink-0 leading-none ${
+                                      m.isRookie
+                                        ? 'bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-400/40'
+                                        : m.tier === 'S'
+                                        ? 'bg-amber-500/20 text-amber-300'
+                                        : m.tier === 'A'
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : m.tier === 'B'
+                                        ? 'bg-sky-500/20 text-sky-300'
+                                        : 'bg-slate-800 text-slate-400'
+                                    }`}
+                                  >
+                                    {m.isRookie ? '신입' : m.tier}
                                   </span>
                                 </button>
                                 <span className="flex items-center gap-1 shrink-0">
@@ -8031,6 +8339,31 @@ export default function App() {
                             );
                           })}
                         </div>
+
+                        {/* Bottom Tier Breakdown (S / A / B / C / 신입) */}
+                        <div className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-2 space-y-1">
+                          <div className="text-[10px] font-extrabold text-slate-400">
+                            등급별 분류
+                          </div>
+                          {[
+                            { key: 'S', label: 'S', badge: 'bg-amber-500/20 text-amber-300', list: data.members.filter((m) => !m.isRookie && m.tier === 'S') },
+                            { key: 'A', label: 'A', badge: 'bg-emerald-500/20 text-emerald-300', list: data.members.filter((m) => !m.isRookie && m.tier === 'A') },
+                            { key: 'B', label: 'B', badge: 'bg-sky-500/20 text-sky-300', list: data.members.filter((m) => !m.isRookie && m.tier === 'B') },
+                            { key: 'C', label: 'C', badge: 'bg-slate-800 text-slate-300', list: data.members.filter((m) => !m.isRookie && m.tier === 'C') },
+                            { key: 'rookie', label: '신입', badge: 'bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-400/40', list: data.members.filter((m) => m.isRookie) },
+                          ]
+                            .filter((g) => g.list.length > 0)
+                            .map((g) => (
+                              <div key={g.key} className="flex items-start gap-1.5 text-[10px] leading-snug">
+                                <span className={`px-1.5 py-0.5 rounded font-black shrink-0 ${g.badge}`}>
+                                  {g.label} {g.list.length}
+                                </span>
+                                <span className="text-slate-300 break-keep">
+                                  {g.list.map((m) => m.name).join(', ')}
+                                </span>
+                              </div>
+                            ))}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -8043,6 +8376,14 @@ export default function App() {
                   >
                     <Share2 className="w-4 h-4 text-emerald-300" />
                     라인업 &amp; 수비 표지 이미지 공유 / 저장
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetAiResult}
+                    className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-rose-500/15 border border-slate-700 hover:border-rose-500/40 text-slate-300 hover:text-rose-300 font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    AI 팀 배정 결과 초기화
                   </button>
                 </div>
               )}
@@ -8207,6 +8548,30 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
+                            const nextRookie = !p.isRookie;
+                            setState((prev) => ({
+                              ...prev,
+                              players: prev.players.map((x) =>
+                                x.id === p.id ? { ...x, isRookie: nextRookie } : x
+                              ),
+                            }));
+                            showToast(
+                              `${p.name} 선수가 ${nextRookie ? '신입으로 지정' : '신입 해제'}되었습니다`,
+                              'emerald'
+                            );
+                          }}
+                          className={`px-2 py-1.5 rounded-lg border text-[11px] font-bold transition ${
+                            p.isRookie
+                              ? 'bg-fuchsia-500/20 border-fuchsia-400/60 text-fuchsia-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-500 hover:text-slate-300'
+                          }`}
+                          title="신입 분류 켜기/끄기"
+                        >
+                          신입
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
                             setEditingRosterPlayer(p);
                             setEditRosterForm({
                               name: p.name,
@@ -8297,18 +8662,38 @@ export default function App() {
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3.5 min-w-0">
-                    {/* Editable Circular Profile Photo */}
-                    <button
-                      type="button"
-                      onClick={() => setShowPhotoModal(true)}
-                      className="relative group shrink-0"
-                      title="프로필 사진 수정"
-                    >
-                      {renderAvatar(statPlayer, 'w-20 h-20 text-xl')}
-                      <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-emerald-500 text-slate-950 border-2 border-slate-900 flex items-center justify-center shadow">
-                        <Camera className="w-3.5 h-3.5" />
-                      </span>
-                    </button>
+                    {/* Editable Circular Profile Photo + Reset Button */}
+                    <div className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowPhotoModal(true)}
+                        className="relative group block"
+                        title="프로필 사진 수정"
+                      >
+                        {renderAvatar(statPlayer, 'w-20 h-20 text-xl')}
+                        <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-emerald-500 text-slate-950 border-2 border-slate-900 flex items-center justify-center shadow">
+                          <Camera className="w-3.5 h-3.5" />
+                        </span>
+                      </button>
+                      {statPlayer.avatarUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setState((prev) => ({
+                              ...prev,
+                              players: prev.players.map((p) =>
+                                p.id === statPlayer.id ? { ...p, avatarUrl: null } : p
+                              ),
+                            }));
+                            showToast('프로필 사진이 초기화되었습니다', 'emerald');
+                          }}
+                          className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-slate-800 hover:bg-rose-500 text-slate-300 hover:text-white border-2 border-slate-900 flex items-center justify-center shadow transition active:scale-95"
+                          title="프로필 사진 초기화"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
 
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
@@ -10350,10 +10735,40 @@ export default function App() {
                     type="button"
                     disabled={modalPickPlayerIds.length === 0}
                     onClick={() => {
+                      const pickSet = new Set(modalPickPlayerIds);
+                      let autoLoadedCount = 0;
+                      const prefsPatch = {};
+                      const avoidsPatch = {};
+                      state.players.forEach((p) => {
+                        if (!pickSet.has(p.id)) return;
+                        const sp = Array.isArray(p.savedPreferredPositions) ? p.savedPreferredPositions : [];
+                        const sa = Array.isArray(p.savedAvoidedPositions) ? p.savedAvoidedPositions : [];
+                        let loadedThis = false;
+                        if (sp.length > 0 && !(preferredPositionsMap[p.id] && preferredPositionsMap[p.id].length > 0)) {
+                          prefsPatch[p.id] = [...sp];
+                          loadedThis = true;
+                        }
+                        if (sa.length > 0 && !(avoidedPositionsMap[p.id] && avoidedPositionsMap[p.id].length > 0)) {
+                          avoidsPatch[p.id] = [...sa];
+                          loadedThis = true;
+                        }
+                        if (loadedThis) autoLoadedCount += 1;
+                      });
                       setAiPoolPlayerIds((prev) => Array.from(new Set([...prev, ...modalPickPlayerIds])));
                       setSelectedAttendees((prev) => Array.from(new Set([...prev, ...modalPickPlayerIds])));
+                      if (Object.keys(prefsPatch).length > 0) {
+                        setPreferredPositionsMap((prev) => ({ ...prev, ...prefsPatch }));
+                      }
+                      if (Object.keys(avoidsPatch).length > 0) {
+                        setAvoidedPositionsMap((prev) => ({ ...prev, ...avoidsPatch }));
+                      }
                       setShowAddFromAllModal(false);
-                      showToast(`${modalPickPlayerIds.length}명의 선수가 AI 팀 밸런싱에 추가되었습니다`, 'emerald');
+                      showToast(
+                        autoLoadedCount > 0
+                          ? `${modalPickPlayerIds.length}명 추가됨 (저장된 보직 ${autoLoadedCount}명 자동 적용)`
+                          : `${modalPickPlayerIds.length}명의 선수가 AI 팀 밸런싱에 추가되었습니다`,
+                        'emerald'
+                      );
                     }}
                     className={`py-2.5 rounded-xl font-extrabold text-xs transition ${
                       modalPickPlayerIds.length === 0
@@ -10438,8 +10853,9 @@ export default function App() {
                       fieldA: `스탯로그_A팀_수비표지_${today}.png`,
                       fieldB: `스탯로그_B팀_수비표지_${today}.png`,
                     };
+                    applyAiLineupToEditor(aiResult);
                     triggerDownloadDataUrl(aiSharePreviews[aiShareTab], fileMap[aiShareTab]);
-                    showToast('현재 표지 이미지를 PNG로 저장했습니다!', 'emerald');
+                    showToast('현재 표지 저장 & 라인업 편집에 자동 반영되었습니다!', 'emerald');
                   }}
                   className="py-2.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
                 >
