@@ -44,7 +44,7 @@ const ADMIN_PW_STORAGE_KEY = 'statlog_admin_pw_v1';
 const AI_STATE_STORAGE_KEY = 'statlog_ai_balance_v1';
 const REGULATION_INNINGS = 5;
 const MAX_EXTRA_INNINGS = 7;
-const APP_VERSION = 'Beta 1.9.31';
+const APP_VERSION = 'v1.0.0';
 const QUALIFIED_MIN_PA = 10;
 const QUALIFIED_MIN_PITCHING_OUTS = 9; // 3.0 IP
 
@@ -6309,6 +6309,44 @@ export default function App() {
   };
 
   const isLightTheme = state.theme === 'light';
+  const isReadOnlyUser = authRequired && !isAdminUnlocked;
+
+  const hasPlayerRecordedStats = (p) => {
+    if (!p) return false;
+    const bList = [p.batterRaw, p.szBatterRaw].filter(Boolean);
+    const hasBat = bList.some(
+      (b) =>
+        (b.pa || 0) > 0 ||
+        (b.ab || 0) > 0 ||
+        (b.hits || 0) > 0 ||
+        (b.bb || 0) > 0 ||
+        (b.hbp || 0) > 0 ||
+        (b.runs || 0) > 0 ||
+        (b.rbi || 0) > 0 ||
+        (b.sb || 0) > 0
+    );
+    if (hasBat) return true;
+    const pList = [p.pitcherRaw, p.szPitcherRaw].filter(Boolean);
+    return pList.some(
+      (pr) =>
+        (pr.pitchingOuts || 0) > 0 ||
+        (pr.hitsAllowed || 0) > 0 ||
+        (pr.runsAllowed || 0) > 0 ||
+        (pr.earnedRuns || 0) > 0 ||
+        (pr.bb || 0) > 0 ||
+        (pr.so || 0) > 0 ||
+        (pr.wins || 0) > 0 ||
+        (pr.losses || 0) > 0 ||
+        (pr.saves || 0) > 0 ||
+        (pr.holds || 0) > 0
+    );
+  };
+
+  useEffect(() => {
+    if (isReadOnlyUser && (activeTab === 'record' || activeTab === 'ai')) {
+      setActiveTab('review');
+    }
+  }, [isReadOnlyUser, activeTab]);
 
   return (
     <div className={`min-h-screen bg-slate-950 text-slate-50 flex justify-center ${isLightTheme ? 'statlog-light' : 'statlog-dark'}`}>
@@ -6726,14 +6764,16 @@ export default function App() {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setShowBackupModal(true)}
-              title="JSON 백업 / 불러오기"
-              className="statlog-header-btn p-2 rounded-xl bg-slate-900 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15 transition"
-            >
-              <Download className="w-4 h-4" />
-            </button>
+            {!isReadOnlyUser && (
+              <button
+                type="button"
+                onClick={() => setShowBackupModal(true)}
+                title="JSON 백업 / 불러오기"
+                className="statlog-header-btn p-2 rounded-xl bg-slate-900 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15 transition"
+              >
+                <Download className="w-4 h-4" />
+              </button>
+            )}
 
             {(!authRequired || isAdminUnlocked) && (
               <button
@@ -6790,7 +6830,7 @@ export default function App() {
         {/* Main Content */}
         <main className="flex-1 px-3.5 py-3 space-y-3 overflow-y-auto">
           {/* ================= TAB 1: 경기 기록 ================= */}
-          {activeTab === 'record' && (
+          {!isReadOnlyUser && activeTab === 'record' && (
             <>
               {/* Top Utility Strip (3-row x 3-col clean grid, no horizontal scroll) */}
               <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-3 space-y-2">
@@ -7878,7 +7918,7 @@ export default function App() {
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-extrabold text-slate-100">실시간 경기 타임라인</h2>
                   <span className="text-[11px] text-slate-400">
-                    총 {state.gameTimeline.length}건 · 터치하여 수정
+                    총 {state.gameTimeline.length}건{!isReadOnlyUser ? ' · 터치하여 수정' : ''}
                   </span>
                 </div>
 
@@ -7896,7 +7936,7 @@ export default function App() {
                           key={log.id}
                           type="button"
                           onClick={() => {
-                            if (log.type === 'play') {
+                            if (!isReadOnlyUser && log.type === 'play') {
                               setEditingPlayLog(log);
                               setEditPlayResult(log.result);
                             }
@@ -8273,7 +8313,7 @@ export default function App() {
           )}
 
           {/* ================= TAB 3: AI 팀 배정 ================= */}
-          {activeTab === 'ai' && (
+          {!isReadOnlyUser && activeTab === 'ai' && (
             <>
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2">
@@ -9166,39 +9206,41 @@ export default function App() {
                     {state.players.length}명
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowSeasonStatsResetModal(true)}
-                    className="px-2 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-extrabold text-[11px] flex items-center gap-1 whitespace-nowrap"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    기록 초기화
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        persistStateSafely(state);
-                      } catch {
-                        showToast('로컬 저장소 용량 제한으로 저장에 실패했습니다', 'rose');
-                        return;
-                      }
-                      await saveToCloudNow(state, true);
-                    }}
-                    className="px-2 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 font-extrabold text-[11px] whitespace-nowrap"
-                  >
-                    명단 저장
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowAddPlayerModal(true)}
-                    className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold text-[11px] flex items-center gap-1 shadow whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    선수 추가
-                  </button>
-                </div>
+                {!isReadOnlyUser && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowSeasonStatsResetModal(true)}
+                      className="px-2 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-extrabold text-[11px] flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      기록 초기화
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          persistStateSafely(state);
+                        } catch {
+                          showToast('로컬 저장소 용량 제한으로 저장에 실패했습니다', 'rose');
+                          return;
+                        }
+                        await saveToCloudNow(state, true);
+                      }}
+                      className="px-2 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 font-extrabold text-[11px] whitespace-nowrap"
+                    >
+                      명단 저장
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddPlayerModal(true)}
+                      className="px-2.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold text-[11px] flex items-center gap-1 shadow whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      선수 추가
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Quick Roster Search + JSON Backup Shortcut */}
@@ -9210,20 +9252,23 @@ export default function App() {
                   onChange={(e) => setRosterSearch(e.target.value)}
                   className="flex-1 bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 outline-none"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowBackupModal(true)}
-                  className="px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 text-[11px] font-extrabold flex items-center gap-1 shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  백업/복원
-                </button>
+                {!isReadOnlyUser && (
+                  <button
+                    type="button"
+                    onClick={() => setShowBackupModal(true)}
+                    className="px-2.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 text-[11px] font-extrabold flex items-center gap-1 shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    백업/복원
+                  </button>
+                )}
               </div>
 
-              {/* Team Filter Pills */}
-              <div className="grid grid-cols-3 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
+              {/* Team Filter Pills (전체 · 참여자 · 우리팀 · 상대팀) */}
+              <div className="grid grid-cols-4 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
                 {[
                   { id: 'all', label: `전체 (${state.players.length})` },
+                  { id: 'recorded', label: `참여자 (${state.players.filter(hasPlayerRecordedStats).length})` },
                   { id: 'our', label: `우리팀 (${state.players.filter((p) => p.team === 'our').length})` },
                   { id: 'opponent', label: `상대팀 (${state.players.filter((p) => p.team === 'opponent').length})` },
                 ].map((tab) => (
@@ -9231,7 +9276,7 @@ export default function App() {
                     key={tab.id}
                     type="button"
                     onClick={() => setRosterTeamFilter(tab.id)}
-                    className={`py-1.5 rounded-lg text-[11px] font-bold transition ${
+                    className={`py-1.5 px-1 rounded-lg text-[10px] font-bold transition whitespace-nowrap ${
                       rosterTeamFilter === tab.id
                         ? 'bg-emerald-500 text-slate-950'
                         : 'text-slate-400 hover:text-slate-200'
@@ -9246,7 +9291,12 @@ export default function App() {
               <div className="space-y-2">
                 {state.players
                   .filter((p) => {
-                    const matchTeam = rosterTeamFilter === 'all' || p.team === rosterTeamFilter;
+                    const matchTeam =
+                      rosterTeamFilter === 'all'
+                        ? true
+                        : rosterTeamFilter === 'recorded'
+                        ? hasPlayerRecordedStats(p)
+                        : p.team === rosterTeamFilter;
                     const q = rosterSearch.trim().toLowerCase();
                     const matchSearch =
                       !q ||
@@ -9273,9 +9323,11 @@ export default function App() {
                             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 text-[10px] font-bold">
                               {p.position}
                             </span>
-                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] font-bold">
-                              {p.tier}
-                            </span>
+                            {!isReadOnlyUser && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] font-bold">
+                                {p.tier}
+                              </span>
+                            )}
                             <span
                               className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                                 p.team === 'our'
@@ -9311,47 +9363,57 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextRookie = !p.isRookie;
-                            setState((prev) => ({
-                              ...prev,
-                              players: prev.players.map((x) =>
-                                x.id === p.id ? { ...x, isRookie: nextRookie } : x
-                              ),
-                            }));
-                            showToast(
-                              `${p.name} 선수가 ${nextRookie ? '신입으로 지정' : '신입 해제'}되었습니다`,
-                              'emerald'
-                            );
-                          }}
-                          className={`px-2 py-1.5 rounded-lg border text-[11px] font-bold transition ${
-                            p.isRookie
-                              ? 'bg-fuchsia-500/20 border-fuchsia-400/60 text-fuchsia-300'
-                              : 'bg-slate-900 border-slate-700 text-slate-500 hover:text-slate-300'
-                          }`}
-                          title="신입 분류 켜기/끄기"
-                        >
-                          신입
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingRosterPlayer(p);
-                            setEditRosterForm({
-                              name: p.name,
-                              jerseyNumber: String(p.jerseyNumber ?? ''),
-                              position: p.position,
-                              throwsBats: p.throwsBats || '우투우타',
-                              tier: p.tier || 'B',
-                              team: p.team || 'unassigned',
-                            });
-                          }}
-                          className="px-2 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold"
-                        >
-                          수정
-                        </button>
+                        {!isReadOnlyUser ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextRookie = !p.isRookie;
+                                setState((prev) => ({
+                                  ...prev,
+                                  players: prev.players.map((x) =>
+                                    x.id === p.id ? { ...x, isRookie: nextRookie } : x
+                                  ),
+                                }));
+                                showToast(
+                                  `${p.name} 선수가 ${nextRookie ? '신입으로 지정' : '신입 해제'}되었습니다`,
+                                  'emerald'
+                                );
+                              }}
+                              className={`px-2 py-1.5 rounded-lg border text-[11px] font-bold transition ${
+                                p.isRookie
+                                  ? 'bg-fuchsia-500/20 border-fuchsia-400/60 text-fuchsia-300'
+                                  : 'bg-slate-900 border-slate-700 text-slate-500 hover:text-slate-300'
+                              }`}
+                              title="신입 분류 켜기/끄기"
+                            >
+                              신입
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingRosterPlayer(p);
+                                setEditRosterForm({
+                                  name: p.name,
+                                  jerseyNumber: String(p.jerseyNumber ?? ''),
+                                  position: p.position,
+                                  throwsBats: p.throwsBats || '우투우타',
+                                  tier: p.tier || 'B',
+                                  team: p.team || 'unassigned',
+                                });
+                              }}
+                              className="px-2 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold"
+                            >
+                              수정
+                            </button>
+                          </>
+                        ) : (
+                          p.isRookie && (
+                            <span className="px-2 py-1 rounded-lg bg-fuchsia-500/15 border border-fuchsia-400/40 text-fuchsia-300 text-[10px] font-bold">
+                              신입
+                            </span>
+                          )
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -9362,14 +9424,16 @@ export default function App() {
                         >
                           스탯
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeletePlayerConfirm(p)}
-                          aria-label={`${p.name} 삭제`}
-                          className="p-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 transition"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {!isReadOnlyUser && (
+                          <button
+                            type="button"
+                            onClick={() => setDeletePlayerConfirm(p)}
+                            aria-label={`${p.name} 삭제`}
+                            className="p-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 transition"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -9428,36 +9492,42 @@ export default function App() {
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3.5 min-w-0">
-                    {/* Editable Circular Profile Photo + Reset Button */}
+                    {/* Editable Circular Profile Photo + Reset Button (Admin only) */}
                     <div className="relative shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setShowPhotoModal(true)}
-                        className="relative group block"
-                        title="프로필 사진 수정"
-                      >
-                        {renderAvatar(statPlayer, 'w-20 h-20 text-xl')}
-                        <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-emerald-500 text-slate-950 border-2 border-slate-900 flex items-center justify-center shadow">
-                          <Camera className="w-3.5 h-3.5" />
-                        </span>
-                      </button>
-                      {statPlayer.avatarUrl && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setState((prev) => ({
-                              ...prev,
-                              players: prev.players.map((p) =>
-                                p.id === statPlayer.id ? { ...p, avatarUrl: null } : p
-                              ),
-                            }));
-                            showToast('프로필 사진이 초기화되었습니다', 'emerald');
-                          }}
-                          className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-slate-800 hover:bg-rose-500 text-slate-300 hover:text-white border-2 border-slate-900 flex items-center justify-center shadow transition active:scale-95"
-                          title="프로필 사진 초기화"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                        </button>
+                      {!isReadOnlyUser ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setShowPhotoModal(true)}
+                            className="relative group block"
+                            title="프로필 사진 수정"
+                          >
+                            {renderAvatar(statPlayer, 'w-20 h-20 text-xl')}
+                            <span className="absolute bottom-0 right-0 w-7 h-7 rounded-full bg-emerald-500 text-slate-950 border-2 border-slate-900 flex items-center justify-center shadow">
+                              <Camera className="w-3.5 h-3.5" />
+                            </span>
+                          </button>
+                          {statPlayer.avatarUrl && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setState((prev) => ({
+                                  ...prev,
+                                  players: prev.players.map((p) =>
+                                    p.id === statPlayer.id ? { ...p, avatarUrl: null } : p
+                                  ),
+                                }));
+                                showToast('프로필 사진이 초기화되었습니다', 'emerald');
+                              }}
+                              className="absolute -top-1 -right-1 w-6 h-6 rounded-full bg-slate-800 hover:bg-rose-500 text-slate-300 hover:text-white border-2 border-slate-900 flex items-center justify-center shadow transition active:scale-95"
+                              title="프로필 사진 초기화"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        renderAvatar(statPlayer, 'w-20 h-20 text-xl')
                       )}
                     </div>
 
@@ -9477,12 +9547,14 @@ export default function App() {
                         <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 text-[10px] font-bold">
                           {statPlayer.throwsBats}
                         </span>
-                        <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 text-[10px] font-bold">
-                          티어 {statPlayer.tier}
-                          {statPlayer.autoTierActive && statPlayer.autoTierScore !== null
-                            ? ` · 자동 ${statPlayer.autoTierScore}점`
-                            : ' · 수동'}
-                        </span>
+                        {!isReadOnlyUser && (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 text-[10px] font-bold">
+                            티어 {statPlayer.tier}
+                            {statPlayer.autoTierActive && statPlayer.autoTierScore !== null
+                              ? ` · 자동 ${statPlayer.autoTierScore}점`
+                              : ' · 수동'}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -10003,12 +10075,14 @@ export default function App() {
           }
         >
           {[
-            { id: 'record', label: '경기', fullLabel: '경기 기록', icon: Activity },
+            { id: 'record', label: '경기', fullLabel: '경기 기록', icon: Activity, adminOnly: true },
             { id: 'review', label: '경기 기록', fullLabel: '경기 기록', icon: ClipboardList },
-            { id: 'ai', label: 'AI팀', fullLabel: 'AI 팀 배정', icon: Sparkles },
+            { id: 'ai', label: 'AI팀', fullLabel: 'AI 팀 배정', icon: Sparkles, adminOnly: true },
             { id: 'roster', label: '명단', fullLabel: '전체 선수 목록', icon: Users },
             { id: 'stats', label: '스탯', fullLabel: '선수 스탯', icon: BarChart3 },
-          ].map((tab) => {
+          ]
+            .filter((tab) => !isReadOnlyUser || !tab.adminOnly)
+            .map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
             const pendingCount =
@@ -12037,7 +12111,8 @@ export default function App() {
                     {statPlayer.name} #{statPlayer.jerseyNumber}
                   </div>
                   <div className="text-xs text-emerald-300 font-bold">
-                    {POSITION_KO[statPlayer.position]} · {statPlayer.throwsBats} · 티어 {statPlayer.tier}
+                    {POSITION_KO[statPlayer.position]} · {statPlayer.throwsBats}
+                    {!isReadOnlyUser ? ` · 티어 ${statPlayer.tier}` : ''}
                   </div>
                 </div>
               </div>
